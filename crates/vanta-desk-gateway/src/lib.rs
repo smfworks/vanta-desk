@@ -846,7 +846,10 @@ mod tests {
                 !line.starts_with(' ') && !line.starts_with('\t'),
                 "{label}: header line has leading whitespace: {line:?}"
             );
-            assert!(line.contains(':'), "{label}: malformed header line {line:?}");
+            assert!(
+                line.contains(':'),
+                "{label}: malformed header line {line:?}"
+            );
             count += 1;
         }
         assert!(count > 0, "{label}: no headers found");
@@ -953,7 +956,10 @@ mod tests {
             .as_str()
             .expect("session_id")
             .to_string();
-        let session_token = created["result"]["token"].as_str().expect("token").to_string();
+        let session_token = created["result"]["token"]
+            .as_str()
+            .expect("token")
+            .to_string();
 
         let list = rpc_call(addr, &token, 4, "desk.session.list", json!({}));
         let sessions = list["result"]["sessions"].as_array().expect("sessions");
