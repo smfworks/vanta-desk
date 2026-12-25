@@ -18,6 +18,7 @@ serde_json.workspace = true
 uuid.workspace = true
 vanta-desk-core.workspace = true
 vanta-desk-journal.workspace = true
+vanta-desk-linux.workspace = true
 vanta-desk-mock.workspace = true
 vanta-desk-protocol.workspace = true
 vanta-desk-secrets.workspace = true
