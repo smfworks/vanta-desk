@@ -17,6 +17,10 @@ use vanta_desk_journal::ActionJournal;
 use vanta_desk_linux::conformance_linux::run_linux_conformance_checks;
 use vanta_desk_linux::probe::LinuxSessionProbe;
 use vanta_desk_linux::{LinuxAdapterConfig, LinuxBackendPreference, LinuxComputerAdapter};
+use vanta_desk_macos::{
+    MacosAdapterConfig, MacosComputerAdapter, conformance_macos::run_macos_conformance_checks,
+    probe::MacosSessionProbe,
+};
 use vanta_desk_mock::MockComputerAdapter;
 use vanta_desk_protocol::{
     ActionRequest, ActionState, ActionType, CapabilityScope, ErrorCode, PROTOCOL_VERSION, Plane,
@@ -147,7 +151,7 @@ fn run_doctor() {
     println!("protocol:  {PROTOCOL_VERSION}");
     println!("os:        {}", env::consts::OS);
     println!("arch:      {}", env::consts::ARCH);
-    println!("slice:     2 (Linux Computer plane: Wayland portals, X11, AT-SPI2 + Terminal plane)");
+    println!("slice:     3 (macOS + Linux Computer planes + Terminal plane)");
     println!("terminal:  PTY/ConPTY ready (portable-pty)");
     println!("keychain:  {}", OsKeychainStore::backend_name());
 
@@ -207,7 +211,32 @@ fn run_doctor() {
             }
         }
         "macos" => {
-            println!("computer:  mock ready; ScreenCaptureKit + Accessibility planned in Slice 3");
+            let probe = MacosSessionProbe::detect();
+            println!(
+                "permissions: screen_recording={}, accessibility={}",
+                probe.permissions.screen_recording, probe.permissions.accessibility
+            );
+            println!(
+                "displays:   count={}, screencapture={}",
+                probe.displays.len(),
+                probe.screencapture_available
+            );
+            for d in &probe.displays {
+                println!(
+                    "display:    id={} {}x{}pt ({}x{}px, scale={}x, primary={})",
+                    d.display_id,
+                    d.logical_width,
+                    d.logical_height,
+                    d.pixel_width,
+                    d.pixel_height,
+                    d.scale_factor,
+                    d.primary
+                );
+            }
+            println!("computer:   readiness={:?}", probe.readiness);
+            for warn in &probe.warnings {
+                println!("warning:    {warn}");
+            }
         }
         "windows" => {
             println!("computer:  mock ready; Windows Graphics Capture + UIA planned in Slice 4");
@@ -225,11 +254,86 @@ fn run_observe(
     embed_base64: bool,
     no_atspi: bool,
 ) -> ExitCode {
+    if env::consts::OS == "macos" {
+        let mut cfg = MacosAdapterConfig::with_defaults();
+        if let Some(disp) = display {
+            match disp.parse::<usize>() {
+                Ok(idx) if idx >= 1 => cfg.display_index = Some(idx),
+                _ => {
+                    let err_json = serde_json::json!({
+                        "error": {
+                            "code": ErrorCode::DeskTargetNotFound.as_str(),
+                            "message": format!("invalid macOS display index '{disp}' (expected 1-based integer)"),
+                        }
+                    });
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        cfg.embed_frame_base64 = embed_base64;
+        cfg.enable_ax = !no_atspi;
+
+        let adapter = match MacosComputerAdapter::connect(cfg) {
+            Ok(a) => a,
+            Err(err) => {
+                let err_json = serde_json::json!({
+                    "error": {
+                        "code": err.code().as_str(),
+                        "message": err.to_string(),
+                    }
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
+        return match adapter.observe_with_png("cli_observe") {
+            Ok((obs, png_bytes)) => {
+                if let Some(path) = out {
+                    if let Err(e) = fs::write(path, &png_bytes) {
+                        eprintln!("failed to write PNG to {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+                match serde_json::to_string_pretty(&obs) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("failed to serialize observation: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(err) => {
+                let err_json = serde_json::json!({
+                    "error": {
+                        "code": err.code().as_str(),
+                        "message": err.to_string(),
+                    }
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if env::consts::OS != "linux" {
         let err_json = serde_json::json!({
             "error": {
                 "code": ErrorCode::DeskBackendUnavailable.as_str(),
-                "message": format!("native observe on {} is planned in a later slice (Slice 3 macOS / Slice 4 Windows)", env::consts::OS),
+                "message": format!("native observe on {} is planned in a later slice (Slice 4 Windows)", env::consts::OS),
             }
         });
         eprintln!(
@@ -440,6 +544,7 @@ fn run_conformance() -> ExitCode {
     let mut report = run_conformance_suite(MockComputerAdapter::new);
     report.cases.extend(run_slice1_conformance_cases());
     report.cases.extend(run_linux_conformance_checks());
+    report.cases.extend(run_macos_conformance_checks());
     println!(
         "Vanta Desk Conformance Suite (backend: {}, protocol: {PROTOCOL_VERSION})",
         report.backend
