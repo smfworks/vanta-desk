@@ -1,12 +1,28 @@
 //! Vanta Desk native CLI binary (`vanta-desk`).
 
+use std::collections::HashMap;
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use chrono::Duration as ChronoDuration;
 use clap::{Parser, Subcommand};
-use vanta_desk_core::conformance::run_conformance_suite;
+use uuid::Uuid;
+use vanta_desk_core::conformance::{ConformanceCaseResult, run_conformance_suite};
+use vanta_desk_core::{ApprovalAuthority, DeskRuntime, FreshnessPolicy};
+use vanta_desk_journal::ActionJournal;
 use vanta_desk_mock::MockComputerAdapter;
-use vanta_desk_protocol::PROTOCOL_VERSION;
+use vanta_desk_protocol::{
+    ActionRequest, ActionState, ActionType, CapabilityScope, ErrorCode, PROTOCOL_VERSION, Plane,
+    ScopeState,
+};
+use vanta_desk_secrets::{
+    MemorySecretStore, OsKeychainStore, SecretStore, SecretValue, redact_secrets,
+};
+use vanta_desk_terminal::{PtyTerminalAdapter, TerminalPolicy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,10 +39,52 @@ struct Cli {
 enum Commands {
     /// Print version, protocol version, and target platform.
     Version,
-    /// Inspect host OS, architecture, display server, and readiness for upcoming slices.
+    /// Inspect host OS, architecture, display server, keychain, and readiness.
     Doctor,
-    /// Run the shared conformance suite against the deterministic mock adapter.
+    /// Run the shared conformance suite (Slice 0 + Slice 1 checks).
     Conformance,
+    /// Inspect and verify the hash-chained SQLite audit log.
+    Audit {
+        #[command(subcommand)]
+        action: AuditCommands,
+    },
+    /// Execute commands through the governed PTY/ConPTY terminal plane.
+    Terminal {
+        #[command(subcommand)]
+        action: TerminalCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCommands {
+    /// Verify the SHA-256 hash chain and monotonic row IDs of an audit database.
+    Verify {
+        /// Path to the SQLite audit/journal database.
+        #[arg(long)]
+        db: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TerminalCommands {
+    /// Run a single command in a confined PTY/ConPTY under a scoped ephemeral session.
+    Exec {
+        /// Allowed working directory root (and initial cwd) for the command.
+        #[arg(long)]
+        cwd: PathBuf,
+        /// Optional SQLite audit/journal database path (uses in-memory DB if omitted).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Wall-clock timeout in milliseconds (default 30000).
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+        /// Additional environment variable names to allow through scrubbing.
+        #[arg(long = "allow-env")]
+        allow_env: Vec<String>,
+        /// Command and arguments to execute after `--`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -43,6 +101,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Commands::Conformance => run_conformance(),
+        Commands::Audit { action } => match action {
+            AuditCommands::Verify { db } => run_audit_verify(&db),
+        },
+        Commands::Terminal { action } => match action {
+            TerminalCommands::Exec {
+                cwd,
+                db,
+                timeout_ms,
+                allow_env,
+                cmd,
+            } => run_terminal_exec(&cwd, db.as_deref(), timeout_ms, allow_env, &cmd),
+        },
     }
 }
 
@@ -53,7 +123,11 @@ fn run_doctor() {
     println!("protocol:  {PROTOCOL_VERSION}");
     println!("os:        {}", env::consts::OS);
     println!("arch:      {}", env::consts::ARCH);
-    println!("slice:     0 (protocol, WAL journal, audit chain, freshness guard, mock adapter)");
+    println!(
+        "slice:     1 (PTY/ConPTY terminal plane, hashed sessions, OS keychain, audit lockdown)"
+    );
+    println!("terminal:  PTY/ConPTY ready (portable-pty)");
+    println!("keychain:  {}", OsKeychainStore::backend_name());
 
     match env::consts::OS {
         "linux" => {
@@ -75,27 +149,161 @@ fn run_doctor() {
                     "unset (headless/container)"
                 }
             );
-            println!("backend:   mock ready; Wayland Portal/PipeWire/EIS + X11 planned in Slice 2");
+            println!("computer:  mock ready; Wayland Portal/PipeWire/EIS + X11 planned in Slice 2");
         }
         "macos" => {
-            println!(
-                "backend:   mock ready; ScreenCaptureKit + Accessibility + Keychain planned in Slice 3"
-            );
+            println!("computer:  mock ready; ScreenCaptureKit + Accessibility planned in Slice 3");
         }
         "windows" => {
-            println!(
-                "backend:   mock ready; Windows Graphics Capture + UIA + ConPTY planned in Slice 4"
-            );
+            println!("computer:  mock ready; Windows Graphics Capture + UIA planned in Slice 4");
         }
         other => {
-            println!("backend:   mock ready; native adapter not targeted for {other}");
+            println!("computer:  mock ready; native adapter not targeted for {other}");
         }
     }
     println!("status:    OK");
 }
 
+fn run_audit_verify(db: &Path) -> ExitCode {
+    if !db.exists() {
+        eprintln!(
+            "audit verify FAILED: database does not exist: {}",
+            db.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    match ActionJournal::open(db) {
+        Ok(journal) => match journal.verify_audit_chain() {
+            Ok(v) => {
+                println!("audit verify OK");
+                println!("db:      {}", db.display());
+                println!("events:  {}", v.verified_count);
+                println!("head:    {}", v.head_hash);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("audit verify FAILED: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!(
+                "audit verify FAILED: could not open {}: {err}",
+                db.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_terminal_exec(
+    cwd: &Path,
+    db: Option<&Path>,
+    timeout_ms: u64,
+    allow_env: Vec<String>,
+    cmd: &[String],
+) -> ExitCode {
+    let Some((program, args)) = cmd.split_first() else {
+        eprintln!("terminal exec FAILED: missing command");
+        return ExitCode::FAILURE;
+    };
+
+    let journal = match db {
+        Some(path) => match ActionJournal::open(path) {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!(
+                    "terminal exec FAILED: could not open db {}: {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => match ActionJournal::open_in_memory() {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!("terminal exec FAILED: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let mut policy = TerminalPolicy::new(vec![cwd.to_path_buf()]);
+    policy.allowed_env = allow_env;
+    policy.default_timeout = Duration::from_millis(timeout_ms);
+    policy.max_timeout = Duration::from_millis(timeout_ms.max(300_000));
+
+    let mut runtime = DeskRuntime::new(
+        MockComputerAdapter::new(),
+        journal,
+        ApprovalAuthority::new([0x51u8; 32]),
+        FreshnessPolicy::default(),
+    )
+    .with_terminal_adapter(PtyTerminalAdapter::new(policy));
+
+    let mut scopes = HashMap::new();
+    scopes.insert(CapabilityScope::DeskTerminalExec, ScopeState::Allow);
+
+    let issued = match runtime.issue_session(
+        "vanta-desk-cli",
+        Some("ephemeral-terminal-exec".to_string()),
+        scopes,
+        ChronoDuration::minutes(10),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("terminal exec FAILED: could not issue session: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let req = ActionRequest {
+        action_id: format!("act_{}", Uuid::new_v4().simple()),
+        plane: Plane::Terminal,
+        action_type: ActionType::TerminalExec,
+        observation_id: None,
+        target: None,
+        args: serde_json::json!({
+            "command": program,
+            "args": args,
+            "cwd": cwd.to_string_lossy(),
+            "timeout_ms": timeout_ms,
+        }),
+        timeout_ms: Some(timeout_ms),
+        approval_token: None,
+        reason: Some("cli terminal exec".to_string()),
+    };
+
+    let result = match runtime.act_with_token(&issued.token, &req) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("terminal exec FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(term) = result.terminal {
+        print!("{}", term.stdout);
+        if !term.stderr.is_empty() {
+            eprint!("{}", term.stderr);
+        }
+        if term.timed_out {
+            eprintln!("terminal exec timed out after {} ms", term.duration_ms);
+            return ExitCode::from(124);
+        }
+        let code = term.exit_code.unwrap_or(1);
+        return ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1));
+    }
+
+    if let Some(err) = result.error {
+        eprintln!("terminal exec DENIED ({}): {}", err.code, err.message);
+    }
+    ExitCode::FAILURE
+}
+
 fn run_conformance() -> ExitCode {
-    let report = run_conformance_suite(MockComputerAdapter::new);
+    let mut report = run_conformance_suite(MockComputerAdapter::new);
+    report.cases.extend(run_slice1_conformance_cases());
     println!(
         "Vanta Desk Conformance Suite (backend: {}, protocol: {PROTOCOL_VERSION})",
         report.backend
@@ -120,4 +328,309 @@ fn run_conformance() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn slice1_shell_cmd(script: &str) -> (&'static str, Vec<&str>) {
+    #[cfg(windows)]
+    {
+        ("cmd.exe", vec!["/C", script])
+    }
+    #[cfg(not(windows))]
+    {
+        ("/bin/sh", vec!["-c", script])
+    }
+}
+
+fn make_temp_sandbox(tag: &str) -> PathBuf {
+    let dir = env::temp_dir().join(format!("vanta-desk-conf-{tag}-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).expect("create conformance sandbox");
+    dir
+}
+
+fn run_case(name: &str, f: impl FnOnce() -> Result<String, String>) -> ConformanceCaseResult {
+    let start = Instant::now();
+    match f() {
+        Ok(detail) => ConformanceCaseResult {
+            name: name.to_string(),
+            passed: true,
+            duration_ms: start.elapsed().as_millis(),
+            detail,
+        },
+        Err(detail) => ConformanceCaseResult {
+            name: name.to_string(),
+            passed: false,
+            duration_ms: start.elapsed().as_millis(),
+            detail,
+        },
+    }
+}
+
+fn run_slice1_conformance_cases() -> Vec<ConformanceCaseResult> {
+    vec![
+        run_case("slice1.terminal_pty_exec_and_audit", || {
+            let dir = make_temp_sandbox("pty");
+            let mut runtime = DeskRuntime::new(
+                MockComputerAdapter::new(),
+                ActionJournal::open_in_memory().map_err(|e| e.to_string())?,
+                ApprovalAuthority::new([0x11u8; 32]),
+                FreshnessPolicy::default(),
+            )
+            .with_terminal_adapter(PtyTerminalAdapter::new(TerminalPolicy::new(vec![
+                dir.clone(),
+            ])));
+            let mut scopes = HashMap::new();
+            scopes.insert(CapabilityScope::DeskTerminalExec, ScopeState::Allow);
+            let issued = runtime
+                .issue_session("conformance", None, scopes, ChronoDuration::minutes(5))
+                .map_err(|e| e.to_string())?;
+            let (cmd, args) = slice1_shell_cmd("echo slice1-pty-ok");
+            let req = ActionRequest {
+                action_id: "act_s1_pty".to_string(),
+                plane: Plane::Terminal,
+                action_type: ActionType::TerminalExec,
+                observation_id: None,
+                target: None,
+                args: serde_json::json!({
+                    "command": cmd,
+                    "args": args,
+                    "cwd": dir.to_string_lossy(),
+                    "timeout_ms": 5000,
+                }),
+                timeout_ms: None,
+                approval_token: None,
+                reason: Some("conformance PTY exec".to_string()),
+            };
+            let res = runtime
+                .act_with_token(&issued.token, &req)
+                .map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&dir);
+            let term = res
+                .terminal
+                .ok_or_else(|| "missing terminal output".to_string())?;
+            if res.state != ActionState::Succeeded
+                || term.exit_code != Some(0)
+                || !term.stdout.contains("slice1-pty-ok")
+            {
+                return Err(format!(
+                    "unexpected result: state={:?}, exit={:?}, stdout={:?}",
+                    res.state, term.exit_code, term.stdout
+                ));
+            }
+            let verified = runtime
+                .journal()
+                .verify_audit_chain()
+                .map_err(|e| e.to_string())?;
+            Ok(format!("exit=0, audit_events={}", verified.verified_count))
+        }),
+        run_case("slice1.terminal_cwd_allowlist_denial", || {
+            let outer = make_temp_sandbox("cwd");
+            let inner = outer.join("allowed");
+            fs::create_dir_all(&inner).map_err(|e| e.to_string())?;
+            let mut runtime = DeskRuntime::new(
+                MockComputerAdapter::new(),
+                ActionJournal::open_in_memory().map_err(|e| e.to_string())?,
+                ApprovalAuthority::new([0x22u8; 32]),
+                FreshnessPolicy::default(),
+            )
+            .with_terminal_adapter(PtyTerminalAdapter::new(TerminalPolicy::new(vec![
+                inner.clone(),
+            ])));
+            let mut scopes = HashMap::new();
+            scopes.insert(CapabilityScope::DeskTerminalExec, ScopeState::Allow);
+            let issued = runtime
+                .issue_session("conformance", None, scopes, ChronoDuration::minutes(5))
+                .map_err(|e| e.to_string())?;
+            let (cmd, args) = slice1_shell_cmd("echo blocked");
+            let req = ActionRequest {
+                action_id: "act_s1_cwd".to_string(),
+                plane: Plane::Terminal,
+                action_type: ActionType::TerminalExec,
+                observation_id: None,
+                target: None,
+                args: serde_json::json!({
+                    "command": cmd,
+                    "args": args,
+                    "cwd": "..",
+                    "timeout_ms": 5000,
+                }),
+                timeout_ms: None,
+                approval_token: None,
+                reason: None,
+            };
+            let res = runtime
+                .act_with_token(&issued.token, &req)
+                .map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&outer);
+            let code = res.error.as_ref().map(|e| e.code);
+            if code != Some(ErrorCode::DeskPathOutsideRoot) {
+                return Err(format!("expected DESK_PATH_OUTSIDE_ROOT, got {code:?}"));
+            }
+            Ok("rejected .. path traversal with DESK_PATH_OUTSIDE_ROOT".to_string())
+        }),
+        run_case("slice1.terminal_env_scrubbing", || {
+            let dir = make_temp_sandbox("env");
+            let mut policy = TerminalPolicy::new(vec![dir.clone()]);
+            policy.allowed_env.push("VDESK_SAFE".to_string());
+            let mut runtime = DeskRuntime::new(
+                MockComputerAdapter::new(),
+                ActionJournal::open_in_memory().map_err(|e| e.to_string())?,
+                ApprovalAuthority::new([0x33u8; 32]),
+                FreshnessPolicy::default(),
+            )
+            .with_terminal_adapter(PtyTerminalAdapter::new(policy));
+            let mut scopes = HashMap::new();
+            scopes.insert(CapabilityScope::DeskTerminalExec, ScopeState::Allow);
+            let issued = runtime
+                .issue_session("conformance", None, scopes, ChronoDuration::minutes(5))
+                .map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let script = "echo SAFE=%VDESK_SAFE% LEAK=%VDESK_SECRET%";
+            #[cfg(not(windows))]
+            let script = "echo SAFE=$VDESK_SAFE LEAK=$VDESK_SECRET";
+            let (cmd, args) = slice1_shell_cmd(script);
+            let req = ActionRequest {
+                action_id: "act_s1_env".to_string(),
+                plane: Plane::Terminal,
+                action_type: ActionType::TerminalExec,
+                observation_id: None,
+                target: None,
+                args: serde_json::json!({
+                    "command": cmd,
+                    "args": args,
+                    "cwd": dir.to_string_lossy(),
+                    "env": { "VDESK_SAFE": "ok", "VDESK_SECRET": "top_secret_leak" },
+                    "timeout_ms": 5000,
+                }),
+                timeout_ms: None,
+                approval_token: None,
+                reason: None,
+            };
+            let res = runtime
+                .act_with_token(&issued.token, &req)
+                .map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&dir);
+            let out = res
+                .terminal
+                .ok_or_else(|| "missing terminal output".to_string())?;
+            if !out.stdout.contains("SAFE=ok") || out.stdout.contains("top_secret_leak") {
+                return Err(format!("env scrubbing failed: {:?}", out.stdout));
+            }
+            Ok("allowlisted env passed; unallowlisted secret scrubbed".to_string())
+        }),
+        run_case("slice1.mid_stream_session_revocation", || {
+            let dir = make_temp_sandbox("revoke");
+            let mut runtime = DeskRuntime::new(
+                MockComputerAdapter::new(),
+                ActionJournal::open_in_memory().map_err(|e| e.to_string())?,
+                ApprovalAuthority::new([0x44u8; 32]),
+                FreshnessPolicy::default(),
+            )
+            .with_terminal_adapter(PtyTerminalAdapter::new(TerminalPolicy::new(vec![
+                dir.clone(),
+            ])));
+            let mut scopes = HashMap::new();
+            scopes.insert(CapabilityScope::DeskTerminalExec, ScopeState::Allow);
+            let issued = runtime
+                .issue_session("conformance", None, scopes, ChronoDuration::minutes(5))
+                .map_err(|e| e.to_string())?;
+            let cancel_handle = runtime
+                .session_cancel_handle(&issued.session_id)
+                .ok_or_else(|| "missing session cancel handle".to_string())?;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                cancel_handle.cancel();
+            });
+            #[cfg(windows)]
+            let script = "ping -n 10 127.0.0.1 >nul";
+            #[cfg(not(windows))]
+            let script = "sleep 10";
+            let (cmd, args) = slice1_shell_cmd(script);
+            let req = ActionRequest {
+                action_id: "act_s1_revoke".to_string(),
+                plane: Plane::Terminal,
+                action_type: ActionType::TerminalExec,
+                observation_id: None,
+                target: None,
+                args: serde_json::json!({
+                    "command": cmd,
+                    "args": args,
+                    "cwd": dir.to_string_lossy(),
+                    "timeout_ms": 10000,
+                }),
+                timeout_ms: None,
+                approval_token: None,
+                reason: None,
+            };
+            let start = Instant::now();
+            let res = runtime
+                .act_with_token(&issued.token, &req)
+                .map_err(|e| e.to_string())?;
+            let elapsed = start.elapsed();
+            let _ = fs::remove_dir_all(&dir);
+            let code = res.error.as_ref().map(|e| e.code);
+            if code != Some(ErrorCode::DeskSessionRevoked) || elapsed >= Duration::from_secs(2) {
+                return Err(format!(
+                    "expected DESK_SESSION_REVOKED <2s, got {code:?} in {elapsed:?}"
+                ));
+            }
+            Ok(format!(
+                "killed running PTY in {} ms with DESK_SESSION_REVOKED",
+                elapsed.as_millis()
+            ))
+        }),
+        run_case("slice1.secrets_redaction_and_crud", || {
+            let store = MemorySecretStore::new();
+            let canary = SecretValue::new("vdesk_canary_9999");
+            if format!("{canary:?}") != "[REDACTED]" || format!("{canary}") != "[REDACTED]" {
+                return Err("SecretValue leaked in Debug/Display".to_string());
+            }
+            store.set("api.key", &canary).map_err(|e| e.to_string())?;
+            let fetched = store.get("api.key").map_err(|e| e.to_string())?;
+            if fetched.expose() != canary.expose() {
+                return Err("MemorySecretStore round-trip mismatch".to_string());
+            }
+            let scrubbed = redact_secrets("token=vdesk_canary_9999!", &[&canary]);
+            if scrubbed != "token=[REDACTED]!" {
+                return Err(format!("canary redaction failed: {scrubbed}"));
+            }
+            store.delete("api.key").map_err(|e| e.to_string())?;
+            Ok("SecretValue redacted, CRUD verified, canary scrubbed".to_string())
+        }),
+        run_case("slice1.audit_chain_integrity_lockdown", || {
+            let mut runtime = DeskRuntime::new(
+                MockComputerAdapter::new(),
+                ActionJournal::open_in_memory().map_err(|e| e.to_string())?,
+                ApprovalAuthority::new([0x55u8; 32]),
+                FreshnessPolicy::default(),
+            );
+            let mut scopes = HashMap::new();
+            scopes.insert(CapabilityScope::DeskTerminalExec, ScopeState::Allow);
+            let issued = runtime
+                .issue_session("conformance", None, scopes, ChronoDuration::minutes(5))
+                .map_err(|e| e.to_string())?;
+            runtime
+                .journal()
+                .tamper_audit_reason_for_conformance(1, "tampered")
+                .map_err(|e| e.to_string())?;
+            let req = ActionRequest {
+                action_id: "act_s1_lockdown".to_string(),
+                plane: Plane::Terminal,
+                action_type: ActionType::TerminalExec,
+                observation_id: None,
+                target: None,
+                args: serde_json::json!({ "command": "echo", "args": ["nope"] }),
+                timeout_ms: None,
+                approval_token: None,
+                reason: None,
+            };
+            let res = runtime
+                .act_with_token(&issued.token, &req)
+                .map_err(|e| e.to_string())?;
+            let code = res.error.as_ref().map(|e| e.code);
+            if code != Some(ErrorCode::DeskAuditLockdown) {
+                return Err(format!("expected DESK_AUDIT_LOCKDOWN, got {code:?}"));
+            }
+            Ok("tampered audit chain triggered DESK_AUDIT_LOCKDOWN".to_string())
+        }),
+    ]
 }

@@ -3,7 +3,9 @@ resolver = "2"
 members = [
     "crates/vanta-desk-protocol",
     "crates/vanta-desk-journal",
+    "crates/vanta-desk-secrets",
     "crates/vanta-desk-core",
+    "crates/vanta-desk-terminal",
     "crates/vanta-desk-mock",
     "crates/vanta-desk",
 ]
@@ -18,17 +20,24 @@ rust-version = "1.85"
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.2"
 hex = "0.4"
 hmac = "0.12"
 jsonschema = { version = "0.29", default-features = false }
+keyring = { version = "3", default-features = false }
+portable-pty = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
 
 vanta-desk-protocol = { path = "crates/vanta-desk-protocol" }
 vanta-desk-journal = { path = "crates/vanta-desk-journal" }
+vanta-desk-secrets = { path = "crates/vanta-desk-secrets" }
 vanta-desk-core = { path = "crates/vanta-desk-core" }
+vanta-desk-terminal = { path = "crates/vanta-desk-terminal" }
 vanta-desk-mock = { path = "crates/vanta-desk-mock" }

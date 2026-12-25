@@ -1,0 +1,21 @@
+[package]
+name = "vanta-desk-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Cross-platform PTY/ConPTY terminal plane adapter for Vanta Desk"
+
+[dependencies]
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-protocol.workspace = true
+vanta-desk-secrets.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+vanta-desk-journal.workspace = true
+vanta-desk-mock.workspace = true
