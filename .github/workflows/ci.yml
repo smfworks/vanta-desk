@@ -80,3 +80,12 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} --bin vanta-desk
       - name: Run workspace tests
         run: cargo test --workspace --target ${{ matrix.target }}
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanta-desk-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/vanta-desk
+            target/${{ matrix.target }}/release/vanta-desk.exe
+          if-no-files-found: error
+          retention-days: 7

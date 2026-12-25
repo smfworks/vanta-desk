@@ -20,6 +20,7 @@ vanta-desk-core.workspace = true
 vanta-desk-journal.workspace = true
 vanta-desk-linux.workspace = true
 vanta-desk-macos.workspace = true
+vanta-desk-windows.workspace = true
 vanta-desk-mock.workspace = true
 vanta-desk-protocol.workspace = true
 vanta-desk-secrets.workspace = true
