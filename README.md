@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/vanta-desk-hero.jpg" alt="Vanta Desk — Clean-Room Cross-Platform Computer-Use Engine" width="100%"></p>
+
 # Vanta Desk
 
 **Vanta Desk** is a clean-room, cross-platform computer-use engine written in Rust. It lets an AI agent or human operator observe a desktop, inspect its accessibility tree, and execute actions across Computer, Browser, and Terminal planes under deny-by-default scopes, observation-bound freshness checks, exact-argument approvals, and a tamper-evident audit log.
