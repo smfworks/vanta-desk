@@ -4,19 +4,23 @@
 pub mod conformance;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use thiserror::Error;
 use uuid::Uuid;
-use vanta_desk_journal::{ActionIntent, ActionJournal, JournalError, JournalStatus, NewAuditEvent};
+use vanta_desk_journal::{
+    ActionIntent, ActionJournal, ChainVerification, JournalError, JournalStatus, NewAuditEvent,
+    SessionRecord,
+};
 use vanta_desk_protocol::{
     ActionError, ActionRequest, ActionResult, ActionState, ActionTarget, ActionType,
     AuditEventType, AuditOutcome, AuditPlane, BackendKind, CapabilityScope, ErrorCode, Observation,
-    PolicyDecision, ReconciliationEffect, ScopeState, SensitiveState, TerminalOutput,
-    canonical_args_sha256,
+    Plane, PolicyDecision, ReconciliationEffect, ScopeState, SensitiveState, TerminalOutput,
+    canonical_args_sha256, sha256_hex,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -65,10 +69,53 @@ pub trait ComputerAdapter: Send + Sync {
     fn release_all(&self) -> Result<(), DeskError>;
 }
 
+/// Lock-free cancellation handle bound to a session for instant stream/process termination.
+#[derive(Debug, Clone, Default)]
+pub struct SessionCancelHandle {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SessionCancelHandle {
+    /// Creates a new active (non-cancelled) handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Signals immediate cancellation to any running streams or child processes.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns true once cancellation has been signaled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
 /// Platform adapter for the Terminal plane (PTY / ConPTY).
 pub trait TerminalAdapter: Send + Sync {
     /// Executes a terminal command or sends input to a terminal session.
     fn exec(&self, req: &ActionRequest) -> Result<TerminalOutput, DeskError>;
+
+    /// Executes a terminal command with a live session cancellation handle.
+    /// Implementations should poll `cancel` at least every 250 ms and kill the child on cancel.
+    fn exec_with_cancel(
+        &self,
+        req: &ActionRequest,
+        cancel: &SessionCancelHandle,
+    ) -> Result<TerminalOutput, DeskError> {
+        if cancel.is_cancelled() {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSessionRevoked,
+                "session revoked before terminal execution",
+            ));
+        }
+        self.exec(req)
+    }
 }
 
 /// Platform adapter for the Browser plane (direct CDP).
@@ -342,15 +389,38 @@ impl Session {
     }
 }
 
-/// Core runtime coordinating sessions, policy, freshness guard, approvals, journal, and adapter.
+/// One-time credential returned when issuing a revocable bearer-token session.
+/// Only the SHA-256 hash of `token` is stored in SQLite.
+#[derive(Debug, Clone)]
+pub struct IssuedSession {
+    pub session_id: String,
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Generates a cryptographically random bearer token with the `vdesk_` prefix.
+pub fn generate_session_token() -> Result<String, DeskError> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| {
+        DeskError::protocol(
+            ErrorCode::DeskBackendUnavailable,
+            format!("OS CSPRNG unavailable: {e}"),
+        )
+    })?;
+    Ok(format!("vdesk_{}", hex::encode(bytes)))
+}
+/// Core runtime coordinating sessions, policy, freshness guard, approvals, journal, and adapters.
 pub struct DeskRuntime<A: ComputerAdapter> {
     adapter: A,
+    terminal: Option<Box<dyn TerminalAdapter>>,
     journal: ActionJournal,
     approvals: ApprovalAuthority,
     freshness_policy: FreshnessPolicy,
     sessions: HashMap<String, Session>,
+    session_cancels: HashMap<String, SessionCancelHandle>,
     observations: HashMap<String, Observation>,
     stopped: bool,
+    audit_locked: bool,
 }
 
 impl<A: ComputerAdapter> DeskRuntime<A> {
@@ -364,12 +434,206 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
     ) -> Self {
         Self {
             adapter,
+            terminal: None,
             journal,
             approvals,
             freshness_policy,
             sessions: HashMap::new(),
+            session_cancels: HashMap::new(),
             observations: HashMap::new(),
             stopped: false,
+            audit_locked: false,
+        }
+    }
+
+    /// Attaches a Terminal plane adapter (PTY / ConPTY) to the runtime.
+    #[must_use]
+    pub fn with_terminal_adapter(mut self, adapter: impl TerminalAdapter + 'static) -> Self {
+        self.terminal = Some(Box::new(adapter));
+        self
+    }
+
+    /// Replaces or sets the Terminal plane adapter on an existing runtime.
+    pub fn set_terminal_adapter(&mut self, adapter: impl TerminalAdapter + 'static) {
+        self.terminal = Some(Box::new(adapter));
+    }
+
+    /// Issues a new capability-scoped session with a random bearer token.
+    /// Only the SHA-256 hash of the token is stored in SQLite.
+    pub fn issue_session(
+        &mut self,
+        caller: impl Into<String>,
+        label: Option<String>,
+        scopes: HashMap<CapabilityScope, ScopeState>,
+        ttl: Duration,
+    ) -> Result<IssuedSession, DeskError> {
+        self.verify_audit_integrity()?;
+        let session_id = format!("ses_{}", Uuid::new_v4().simple());
+        let token = generate_session_token()?;
+        let token_hash = sha256_hex(token.as_bytes());
+        let now = Utc::now();
+        let expires_at = now + ttl;
+        let caller_str = caller.into();
+
+        let mut session = Session::new(session_id.clone(), caller_str.clone(), ttl);
+        session.expires_at = expires_at;
+        for (scope, state) in &scopes {
+            session.set_scope(*scope, *state);
+        }
+
+        let scopes_json =
+            serde_json::to_string(&session.scopes).unwrap_or_else(|_| "{}".to_string());
+        self.journal.insert_session(&SessionRecord {
+            session_id: session_id.clone(),
+            token_hash,
+            caller: caller_str.clone(),
+            label,
+            scopes_json,
+            issued_at: now.to_rfc3339(),
+            expires_at: expires_at.to_rfc3339(),
+            revoked_at: None,
+        })?;
+
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: session_id.clone(),
+            caller: caller_str,
+            bot_id: None,
+            event_type: AuditEventType::SessionCreated,
+            plane: Some(AuditPlane::Control),
+            action_type: None,
+            scope: None,
+            outcome: AuditOutcome::Allow,
+            code: None,
+            reason: Some("session issued with hashed bearer token".to_string()),
+            action_id: None,
+            observation_id: None,
+            args_sha256: None,
+            evidence_sha256: None,
+        })?;
+
+        self.sessions.insert(session_id.clone(), session);
+        self.session_cancels
+            .insert(session_id.clone(), SessionCancelHandle::new());
+
+        Ok(IssuedSession {
+            session_id,
+            token,
+            expires_at,
+        })
+    }
+
+    /// Authenticates a plaintext bearer token by hashing it with SHA-256 and checking SQLite.
+    pub fn authenticate_token(&self, bearer_token: &str) -> Result<Session, DeskError> {
+        let token_hash = sha256_hex(bearer_token.as_bytes());
+        let Some(rec) = self.journal.get_session_by_token_hash(&token_hash)? else {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskUnauthenticated,
+                "unknown bearer token",
+            ));
+        };
+        if rec.revoked_at.is_some()
+            || self
+                .session_cancels
+                .get(&rec.session_id)
+                .is_some_and(SessionCancelHandle::is_cancelled)
+        {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSessionRevoked,
+                "session has been revoked",
+            ));
+        }
+        let expires_at = DateTime::parse_from_rfc3339(&rec.expires_at)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| {
+                DeskError::protocol(
+                    ErrorCode::DeskUnauthenticated,
+                    "corrupt session expiry timestamp",
+                )
+            })?;
+        if Utc::now() > expires_at {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSessionExpired,
+                "session has expired",
+            ));
+        }
+        let scopes: HashMap<CapabilityScope, ScopeState> =
+            serde_json::from_str(&rec.scopes_json).unwrap_or_default();
+        Ok(Session {
+            session_id: rec.session_id,
+            caller: rec.caller,
+            scopes,
+            expires_at,
+            revoked: false,
+        })
+    }
+
+    /// Returns the cancellation handle for `session_id`, if registered.
+    #[must_use]
+    pub fn session_cancel_handle(&self, session_id: &str) -> Option<SessionCancelHandle> {
+        self.session_cancels.get(session_id).cloned()
+    }
+
+    /// Verifies the hash-chained audit log and enters lockdown if tampering is detected.
+    pub fn verify_audit_integrity(&mut self) -> Result<ChainVerification, DeskError> {
+        if self.audit_locked {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskAuditLockdown,
+                "audit log is in integrity lockdown",
+            ));
+        }
+        match self.journal.verify_audit_chain() {
+            Ok(v) => Ok(v),
+            Err(JournalError::AuditChainTampered { row_id, reason }) => {
+                self.audit_locked = true;
+                Err(DeskError::protocol(
+                    ErrorCode::DeskAuditLockdown,
+                    format!("audit chain integrity failure at row {row_id}: {reason}"),
+                ))
+            }
+            Err(other) => Err(DeskError::Journal(other)),
+        }
+    }
+
+    /// Authenticates `bearer_token` and executes `req` under its session.
+    pub fn act_with_token(
+        &mut self,
+        bearer_token: &str,
+        req: &ActionRequest,
+    ) -> Result<ActionResult, DeskError> {
+        let args_sha = canonical_args_sha256(&req.args);
+        let scope_name = req.action_type.required_scope().as_str().to_string();
+        match self.authenticate_token(bearer_token) {
+            Ok(session) => self.act(&session.session_id, req),
+            Err(DeskError::Protocol { code, message }) => {
+                if !self.audit_locked {
+                    let _ = self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: "unauthenticated".to_string(),
+                        caller: "unknown".to_string(),
+                        bot_id: None,
+                        event_type: AuditEventType::ActionDecided,
+                        plane: Some(req.plane.into()),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::Block,
+                        code: Some(code.as_str().to_string()),
+                        reason: Some(message.clone()),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: req.observation_id.clone(),
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: None,
+                    });
+                }
+                Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    ActionState::Denied,
+                    code,
+                    &message,
+                    None,
+                ))
+            }
+            Err(other) => Err(other),
         }
     }
 
@@ -391,12 +655,18 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
             args_sha256: None,
             evidence_sha256: None,
         })?;
-        self.sessions.insert(session.session_id.clone(), session);
+        let sid = session.session_id.clone();
+        self.sessions.insert(sid.clone(), session);
+        self.session_cancels.entry(sid).or_default();
         Ok(())
     }
 
     /// Immediately revokes a session and releases any held inputs.
     pub fn revoke_session(&mut self, session_id: &str) -> Result<(), DeskError> {
+        if let Some(handle) = self.session_cancels.get(session_id) {
+            handle.cancel();
+        }
+        let _ = self.journal.revoke_session(session_id, Utc::now())?;
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.revoked = true;
             let caller = session.caller.clone();
@@ -424,6 +694,9 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
     /// Triggers emergency stop, refusing all subsequent actions and releasing held inputs.
     pub fn trigger_emergency_stop(&mut self) -> Result<(), DeskError> {
         self.stopped = true;
+        for handle in self.session_cancels.values() {
+            handle.cancel();
+        }
         self.adapter.release_all()?;
         self.journal.append_audit_event(&NewAuditEvent {
             session_id: "control".to_string(),
@@ -509,6 +782,18 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
         let args_sha = canonical_args_sha256(&req.args);
         let required_scope = req.action_type.required_scope();
         let scope_name = required_scope.as_str().to_string();
+
+        if let Err(DeskError::Protocol { code, message }) = self.verify_audit_integrity() {
+            return Ok(self.denied_result(
+                req,
+                &scope_name,
+                &args_sha,
+                ActionState::Denied,
+                code,
+                &message,
+                None,
+            ));
+        }
 
         if self.stopped {
             return Ok(self.denied_result(
@@ -748,6 +1033,22 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                             Some(audit.entry_hash),
                         ));
                     }
+                    self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: session_id.to_string(),
+                        caller: session.caller.clone(),
+                        bot_id: None,
+                        event_type: AuditEventType::ApprovalGranted,
+                        plane: Some(req.plane.into()),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::Allow,
+                        code: None,
+                        reason: Some("exact-argument approval token verified".to_string()),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: req.observation_id.clone(),
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: None,
+                    })?;
                 }
             }
         }
@@ -762,6 +1063,113 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
             args_sha256: args_sha.clone(),
             reason: req.reason.clone(),
         })?;
+
+        // Dispatch to Terminal plane adapter when Plane::Terminal
+        if req.plane == Plane::Terminal {
+            let Some(terminal) = self.terminal.as_deref() else {
+                self.journal
+                    .record_result(&req.action_id, JournalStatus::Failed, None)?;
+                return Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    ActionState::Failed,
+                    ErrorCode::DeskBackendUnavailable,
+                    "terminal adapter not configured",
+                    None,
+                ));
+            };
+            let cancel_handle = self
+                .session_cancels
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default();
+            match terminal.exec_with_cancel(req, &cancel_handle) {
+                Ok(term_out) => {
+                    let evidence_hash = sha256_hex(term_out.stdout.as_bytes());
+                    let audit = self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: session_id.to_string(),
+                        caller: session.caller.clone(),
+                        bot_id: None,
+                        event_type: AuditEventType::ActionFinished,
+                        plane: Some(AuditPlane::Terminal),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::Allow,
+                        code: None,
+                        reason: req.reason.clone(),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: None,
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: Some(evidence_hash),
+                    })?;
+                    let result = ActionResult {
+                        action_id: req.action_id.clone(),
+                        state: ActionState::Succeeded,
+                        decision: PolicyDecision::Allow,
+                        scope: Some(scope_name),
+                        approval_id: None,
+                        args_sha256: Some(args_sha),
+                        hit_element: None,
+                        pre_observation_id: None,
+                        post_observation: None,
+                        terminal: Some(term_out),
+                        reconciliation: None,
+                        error: None,
+                        audit_entry_hash: Some(audit.entry_hash),
+                    };
+                    let serialized =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+                    self.journal.record_result(
+                        &req.action_id,
+                        JournalStatus::Succeeded,
+                        Some(&serialized),
+                    )?;
+                    return Ok(result);
+                }
+                Err(DeskError::Protocol { code, message }) => {
+                    let audit = self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: session_id.to_string(),
+                        caller: session.caller.clone(),
+                        bot_id: None,
+                        event_type: AuditEventType::ActionFinished,
+                        plane: Some(AuditPlane::Terminal),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::Block,
+                        code: Some(code.as_str().to_string()),
+                        reason: Some(message.clone()),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: None,
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: None,
+                    })?;
+                    let state = ActionState::Denied;
+                    let result = self.denied_result(
+                        req,
+                        &scope_name,
+                        &args_sha,
+                        state,
+                        code,
+                        &message,
+                        Some(audit.entry_hash),
+                    );
+                    let serialized =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+                    self.journal.record_result(
+                        &req.action_id,
+                        JournalStatus::Failed,
+                        Some(&serialized),
+                    )?;
+                    return Ok(result);
+                }
+                Err(err) => {
+                    self.journal
+                        .record_result(&req.action_id, JournalStatus::Failed, None)?;
+                    return Err(err);
+                }
+            }
+        }
 
         // Dispatch to platform adapter
         match self.adapter.execute_computer_action(req) {
@@ -874,7 +1282,13 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                 "unknown session_id",
             ));
         };
-        if session.revoked {
+        if session.revoked
+            || self
+                .session_cancels
+                .get(session_id)
+                .is_some_and(SessionCancelHandle::is_cancelled)
+            || self.journal.is_session_revoked(session_id)?
+        {
             return Err(DeskError::protocol(
                 ErrorCode::DeskSessionRevoked,
                 "session has been revoked",

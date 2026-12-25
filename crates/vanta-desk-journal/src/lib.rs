@@ -137,6 +137,19 @@ pub struct ChainVerification {
     pub head_hash: String,
 }
 
+/// Persisted capability-scoped session record (stores only SHA-256 hash of bearer token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub token_hash: String,
+    pub caller: String,
+    pub label: Option<String>,
+    pub scopes_json: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
+}
+
 /// SQLite-backed write-ahead action journal and tamper-evident audit chain.
 pub struct ActionJournal {
     conn: Connection,
@@ -203,6 +216,20 @@ impl ActionJournal {
                 prev_hash       TEXT NOT NULL,
                 entry_hash      TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id  TEXT PRIMARY KEY,
+                token_hash  TEXT NOT NULL UNIQUE,
+                caller      TEXT NOT NULL,
+                label       TEXT,
+                scopes_json TEXT NOT NULL,
+                issued_at   TEXT NOT NULL,
+                expires_at  TEXT NOT NULL,
+                revoked_at  TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_token_hash
+                ON sessions(token_hash);
             "#,
         )?;
         Ok(())
@@ -571,11 +598,123 @@ impl ActionJournal {
         })
     }
 
+    /// Persists a newly issued session record (token MUST already be SHA-256 hashed).
+    pub fn insert_session(&self, rec: &SessionRecord) -> Result<(), JournalError> {
+        self.conn.execute(
+            "INSERT INTO sessions (session_id, token_hash, caller, label, scopes_json, issued_at, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.session_id,
+                rec.token_hash,
+                rec.caller,
+                rec.label,
+                rec.scopes_json,
+                rec.issued_at,
+                rec.expires_at,
+                rec.revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a session record by `session_id`.
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, JournalError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, token_hash, caller, label, scopes_json, issued_at, expires_at, revoked_at
+             FROM sessions WHERE session_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![session_id], row_to_session_record)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Looks up a session record by the SHA-256 hex digest of its bearer token.
+    pub fn get_session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionRecord>, JournalError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, token_hash, caller, label, scopes_json, issued_at, expires_at, revoked_at
+             FROM sessions WHERE token_hash = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![token_hash], row_to_session_record)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Marks a session as revoked at `revoked_at`. Returns true if a session row was updated.
+    pub fn revoke_session(
+        &self,
+        session_id: &str,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<bool, JournalError> {
+        let ts = revoked_at.to_rfc3339();
+        let updated = self.conn.execute(
+            "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?1) WHERE session_id = ?2",
+            params![ts, session_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Returns true if `session_id` exists in SQLite and has a non-null `revoked_at`.
+    pub fn is_session_revoked(&self, session_id: &str) -> Result<bool, JournalError> {
+        let revoked_at: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT revoked_at FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(revoked_at, Some(Some(_))))
+    }
+
+    /// Lists all persisted sessions ordered by issuance time.
+    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, JournalError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, token_hash, caller, label, scopes_json, issued_at, expires_at, revoked_at
+             FROM sessions ORDER BY issued_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_session_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Conformance helper: intentionally mutates an audit row to verify lockdown detection.
+    #[doc(hidden)]
+    pub fn tamper_audit_reason_for_conformance(
+        &self,
+        row_id: i64,
+        new_reason: &str,
+    ) -> Result<(), JournalError> {
+        self.conn.execute(
+            "UPDATE audit_events SET reason = ?1 WHERE id = ?2",
+            params![new_reason, row_id],
+        )?;
+        Ok(())
+    }
+
     /// Exposes a reference to the underlying SQLite connection for tests.
     #[cfg(test)]
     fn connection(&self) -> &Connection {
         &self.conn
     }
+}
+
+fn row_to_session_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    Ok(SessionRecord {
+        session_id: row.get(0)?,
+        token_hash: row.get(1)?,
+        caller: row.get(2)?,
+        label: row.get(3)?,
+        scopes_json: row.get(4)?,
+        issued_at: row.get(5)?,
+        expires_at: row.get(6)?,
+        revoked_at: row.get(7)?,
+    })
 }
 
 fn row_to_journal_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
@@ -792,5 +931,46 @@ mod tests {
             err,
             JournalError::AuditChainTampered { row_id: 3, .. }
         ));
+    }
+
+    #[test]
+    fn session_store_hashes_and_revokes_sessions() {
+        let journal = ActionJournal::open_in_memory().expect("open memory journal");
+        let now = Utc::now();
+        let token_hash = sha256_hex(b"vdesk_plaintext_never_stored");
+        let rec = SessionRecord {
+            session_id: "ses_hash_1".to_string(),
+            token_hash: token_hash.clone(),
+            caller: "cli-user".to_string(),
+            label: Some("ephemeral".to_string()),
+            scopes_json: r#"{"terminal.exec":"allow"}"#.to_string(),
+            issued_at: now.to_rfc3339(),
+            expires_at: (now + chrono::Duration::minutes(10)).to_rfc3339(),
+            revoked_at: None,
+        };
+        journal.insert_session(&rec).expect("insert session");
+
+        let fetched = journal
+            .get_session_by_token_hash(&token_hash)
+            .expect("lookup by hash")
+            .expect("session exists");
+        assert_eq!(fetched.session_id, "ses_hash_1");
+        assert!(fetched.revoked_at.is_none());
+        assert!(
+            !journal
+                .is_session_revoked("ses_hash_1")
+                .expect("check not revoked")
+        );
+
+        let changed = journal
+            .revoke_session("ses_hash_1", Utc::now())
+            .expect("revoke");
+        assert!(changed);
+        assert!(
+            journal
+                .is_session_revoked("ses_hash_1")
+                .expect("check revoked")
+        );
+        assert_eq!(journal.list_sessions().expect("list").len(), 1);
     }
 }

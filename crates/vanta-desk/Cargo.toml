@@ -5,13 +5,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+description = "Vanta Desk — clean-room cross-platform computer-use engine"
 
 [[bin]]
 name = "vanta-desk"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 vanta-desk-core.workspace = true
+vanta-desk-journal.workspace = true
 vanta-desk-mock.workspace = true
 vanta-desk-protocol.workspace = true
+vanta-desk-secrets.workspace = true
+vanta-desk-terminal.workspace = true
