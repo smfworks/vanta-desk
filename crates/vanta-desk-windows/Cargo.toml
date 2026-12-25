@@ -1,0 +1,36 @@
+[package]
+name = "vanta-desk-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Windows Computer plane adapter for Vanta Desk (GDI/WGC capture, UI Automation, SendInput, and UIPI guards)"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-protocol.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

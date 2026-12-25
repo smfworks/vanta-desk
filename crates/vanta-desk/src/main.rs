@@ -30,6 +30,10 @@ use vanta_desk_secrets::{
     MemorySecretStore, OsKeychainStore, SecretStore, SecretValue, redact_secrets,
 };
 use vanta_desk_terminal::{PtyTerminalAdapter, TerminalPolicy};
+use vanta_desk_windows::{
+    WindowsAdapterConfig, WindowsComputerAdapter,
+    conformance_windows::run_windows_conformance_checks, probe::WindowsSessionProbe,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -151,7 +155,7 @@ fn run_doctor() {
     println!("protocol:  {PROTOCOL_VERSION}");
     println!("os:        {}", env::consts::OS);
     println!("arch:      {}", env::consts::ARCH);
-    println!("slice:     3 (macOS + Linux Computer planes + Terminal plane)");
+    println!("slice:     4 (Windows + macOS + Linux Computer planes + Terminal plane)");
     println!("terminal:  PTY/ConPTY ready (portable-pty)");
     println!("keychain:  {}", OsKeychainStore::backend_name());
 
@@ -239,7 +243,35 @@ fn run_doctor() {
             }
         }
         "windows" => {
-            println!("computer:  mock ready; Windows Graphics Capture + UIA planned in Slice 4");
+            let probe = WindowsSessionProbe::detect();
+            println!(
+                "desktop:    window={}, input_desktop={}, elevated={}, uia={}, wgc={}",
+                probe.desktop_window_present,
+                probe.input_desktop_accessible,
+                probe.elevation.is_elevated,
+                probe.uia_available,
+                probe.wgc_available
+            );
+            println!("displays:   count={}", probe.displays.len());
+            for d in &probe.displays {
+                println!(
+                    "display:    id={} ({}) {}x{} at ({},{}) dpi={}x{} (scale={}x, primary={})",
+                    d.display_id,
+                    d.device_name,
+                    d.width,
+                    d.height,
+                    d.x,
+                    d.y,
+                    d.dpi_x,
+                    d.dpi_y,
+                    d.scale_factor,
+                    d.primary
+                );
+            }
+            println!("computer:   readiness={:?}", probe.readiness);
+            for warn in &probe.warnings {
+                println!("warning:    {warn}");
+            }
         }
         other => {
             println!("computer:  mock ready; native adapter not targeted for {other}");
@@ -329,11 +361,86 @@ fn run_observe(
         };
     }
 
+    if env::consts::OS == "windows" {
+        let mut cfg = WindowsAdapterConfig::with_defaults();
+        if let Some(disp) = display {
+            match disp.parse::<usize>() {
+                Ok(idx) if idx >= 1 => cfg.display_index = Some(idx),
+                _ => {
+                    let err_json = serde_json::json!({
+                        "error": {
+                            "code": ErrorCode::DeskTargetNotFound.as_str(),
+                            "message": format!("invalid Windows display index '{disp}' (expected 1-based integer)"),
+                        }
+                    });
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        cfg.embed_frame_base64 = embed_base64;
+        cfg.enable_uia = !no_atspi;
+
+        let adapter = match WindowsComputerAdapter::connect(cfg) {
+            Ok(a) => a,
+            Err(err) => {
+                let err_json = serde_json::json!({
+                    "error": {
+                        "code": err.code().as_str(),
+                        "message": err.to_string(),
+                    }
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
+        return match adapter.observe_with_png("cli_observe") {
+            Ok((obs, png_bytes)) => {
+                if let Some(path) = out {
+                    if let Err(e) = fs::write(path, &png_bytes) {
+                        eprintln!("failed to write PNG to {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+                match serde_json::to_string_pretty(&obs) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("failed to serialize observation: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(err) => {
+                let err_json = serde_json::json!({
+                    "error": {
+                        "code": err.code().as_str(),
+                        "message": err.to_string(),
+                    }
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json).unwrap_or_default()
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if env::consts::OS != "linux" {
         let err_json = serde_json::json!({
             "error": {
                 "code": ErrorCode::DeskBackendUnavailable.as_str(),
-                "message": format!("native observe on {} is planned in a later slice (Slice 4 Windows)", env::consts::OS),
+                "message": format!("native observe is not supported on {}", env::consts::OS),
             }
         });
         eprintln!(
@@ -545,6 +652,7 @@ fn run_conformance() -> ExitCode {
     report.cases.extend(run_slice1_conformance_cases());
     report.cases.extend(run_linux_conformance_checks());
     report.cases.extend(run_macos_conformance_checks());
+    report.cases.extend(run_windows_conformance_checks());
     println!(
         "Vanta Desk Conformance Suite (backend: {}, protocol: {PROTOCOL_VERSION})",
         report.backend
