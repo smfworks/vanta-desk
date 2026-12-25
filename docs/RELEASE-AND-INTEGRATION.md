@@ -32,6 +32,7 @@ If `VANTA_DESK_GATEWAY_TOKEN` is unset, `vanta-desk serve` generates a fresh 32-
 | --- | --- |
 | `desk.doctor` | Host OS, arch, active adapter label, protocol version, active sessions, pending approvals |
 | `desk.session.create` | Create a revocable capability-scoped session (deny-by-default) |
+| `desk.session.list` | List currently active sessions (session id, caller, scopes, expiry; never bearer tokens) |
 | `desk.session.revoke` | Immediately revoke a session and cancel any pending Approval Cards for that session |
 | `desk.observe` | Capture a redacted Computer-plane observation and broadcast an SSE `observation` event |
 | `desk.act` | Execute a policy-gated action; when policy is `ask`, creates a pending **Approval Card** and broadcasts `approval_requested` instead of executing |
@@ -97,7 +98,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ### Step 2: Verify SLSA / Sigstore Build Provenance Attestation
 ```bash
-gh attestation verify vanta-desk-v0.1.0-aarch64-apple-darwin.tar.gz \
+gh attestation verify vanta-desk-v0.1.1-aarch64-apple-darwin.tar.gz \
   --repo smfworks/vanta-desk
 ```
 

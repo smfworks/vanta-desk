@@ -419,6 +419,15 @@ pub fn generate_session_token() -> Result<String, DeskError> {
     })?;
     Ok(format!("vdesk_{}", hex::encode(bytes)))
 }
+/// Public, token-free summary of a currently active session.
+#[derive(Debug, Clone)]
+pub struct ActiveSession {
+    pub session_id: String,
+    pub caller: String,
+    pub scopes: HashMap<CapabilityScope, ScopeState>,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// Core runtime coordinating sessions, policy, freshness guard, approvals, journal, and adapters.
 pub struct DeskRuntime<A: ComputerAdapter> {
     adapter: A,
@@ -751,6 +760,45 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
     #[must_use]
     pub fn journal(&self) -> &ActionJournal {
         &self.journal
+    }
+
+    /// Returns the sessions that are currently usable, ordered by session_id.
+    ///
+    /// A session is active only when it was issued by this runtime instance, has
+    /// not been revoked (in memory, via its cancel handle, or in the journal),
+    /// and has not expired. Sessions persisted by an earlier process are not
+    /// usable after a restart, so they are never reported as active.
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<ActiveSession> {
+        let now = Utc::now();
+        let mut active: Vec<ActiveSession> = self
+            .sessions
+            .values()
+            .filter(|session| {
+                if session.revoked || now > session.expires_at {
+                    return false;
+                }
+                if self
+                    .session_cancels
+                    .get(&session.session_id)
+                    .is_some_and(SessionCancelHandle::is_cancelled)
+                {
+                    return false;
+                }
+                !self
+                    .journal
+                    .is_session_revoked(&session.session_id)
+                    .unwrap_or(true)
+            })
+            .map(|session| ActiveSession {
+                session_id: session.session_id.clone(),
+                caller: session.caller.clone(),
+                scopes: session.scopes.clone(),
+                expires_at: session.expires_at,
+            })
+            .collect();
+        active.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        active
     }
 
     /// Exposes the approval authority.

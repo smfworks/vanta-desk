@@ -796,4 +796,234 @@ mod tests {
 
         gw.shutdown();
     }
+
+    /// Reads a full raw HTTP response (status line, headers, and body) as text.
+    fn raw_http_full(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect loopback gateway");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        let payload = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
+            payload.len()
+        );
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        if let Some(t) = token {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        req.push_str(payload);
+        stream.write_all(req.as_bytes()).expect("write request");
+        stream.flush().expect("flush");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read response");
+        resp
+    }
+
+    /// Asserts RFC 9110/9112 header formatting: no header line starts with SP or HTAB.
+    fn assert_no_indented_headers(resp: &str, label: &str) {
+        let (head, _) = resp
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("{label}: response has no header terminator"));
+        let mut lines = head.split("\r\n");
+        let status = lines.next().unwrap_or("");
+        assert!(
+            status.starts_with("HTTP/1.1 "),
+            "{label}: bad status line {status:?}"
+        );
+        let mut count = 0;
+        for line in lines {
+            assert!(
+                !line.starts_with(' ') && !line.starts_with('\t'),
+                "{label}: header line has leading whitespace: {line:?}"
+            );
+            assert!(line.contains(':'), "{label}: malformed header line {line:?}");
+            count += 1;
+        }
+        assert!(count > 0, "{label}: no headers found");
+    }
+
+    fn rpc_call(addr: SocketAddr, token: &str, id: u64, method: &str, params: Value) -> Value {
+        let (_, body) = raw_http(
+            addr,
+            "POST",
+            "/rpc",
+            Some(token),
+            Some(
+                &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+                    .to_string(),
+            ),
+        );
+        serde_json::from_str(&body).expect("rpc json")
+    }
+
+    #[test]
+    fn http_response_headers_have_no_leading_whitespace() {
+        let mut gw = spawn_test_gateway();
+        let addr = gw.addr();
+        let token = gw.token().to_string();
+
+        let health = raw_http_full(addr, "GET", "/healthz", None, None);
+        assert_no_indented_headers(&health, "GET /healthz");
+        assert!(health.contains("\r\nContent-Type: application/json\r\n"));
+
+        let console = raw_http_full(addr, "GET", "/", None, None);
+        assert_no_indented_headers(&console, "GET /");
+
+        let unauth = raw_http_full(
+            addr,
+            "POST",
+            "/rpc",
+            None,
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"desk.doctor"}"#),
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+        assert_no_indented_headers(&unauth, "POST /rpc 401");
+
+        let rpc = raw_http_full(
+            addr,
+            "POST",
+            "/rpc",
+            Some(&token),
+            Some(r#"{"jsonrpc":"2.0","id":2,"method":"desk.doctor"}"#),
+        );
+        assert_no_indented_headers(&rpc, "POST /rpc");
+
+        let missing = raw_http_full(addr, "GET", "/does-not-exist", None, None);
+        assert_no_indented_headers(&missing, "GET /does-not-exist");
+
+        // SSE stream: read until the header terminator arrives.
+        let mut stream = TcpStream::connect(addr).expect("connect sse");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        let req = format!(
+            "GET /events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write sse request");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).expect("read sse headers");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let sse = String::from_utf8_lossy(&buf).to_string();
+        assert!(sse.contains("text/event-stream"), "sse headers: {sse:?}");
+        assert_no_indented_headers(&sse, "GET /events");
+        drop(stream);
+
+        gw.shutdown();
+    }
+
+    #[test]
+    fn session_list_and_active_count_track_revocation() {
+        let mut gw = spawn_test_gateway();
+        let addr = gw.addr();
+        let token = gw.token().to_string();
+
+        let doctor = rpc_call(addr, &token, 1, "desk.doctor", json!({}));
+        assert_eq!(doctor["result"]["sessions_active"], 0);
+        let list = rpc_call(addr, &token, 2, "desk.session.list", json!({}));
+        assert_eq!(list["result"]["sessions"].as_array().map(Vec::len), Some(0));
+
+        let created = rpc_call(
+            addr,
+            &token,
+            3,
+            "desk.session.create",
+            json!({
+                "caller": "session-list-test",
+                "scopes": { "desk.screen.observe": "allow" },
+                "ttl_seconds": 300
+            }),
+        );
+        let session_id = created["result"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_string();
+        let session_token = created["result"]["token"].as_str().expect("token").to_string();
+
+        let list = rpc_call(addr, &token, 4, "desk.session.list", json!({}));
+        let sessions = list["result"]["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], session_id.as_str());
+        assert_eq!(sessions[0]["caller"], "session-list-test");
+        assert_eq!(sessions[0]["scopes"]["desk.screen.observe"], "allow");
+        assert!(sessions[0]["expires_at"].is_string());
+        assert!(sessions[0].get("token").is_none());
+        assert!(
+            !list.to_string().contains(&session_token),
+            "session list must never expose bearer tokens"
+        );
+        assert_eq!(list["result"]["sessions_active"], 1);
+        let doctor = rpc_call(addr, &token, 5, "desk.doctor", json!({}));
+        assert_eq!(doctor["result"]["sessions_active"], 1);
+
+        let revoked = rpc_call(
+            addr,
+            &token,
+            6,
+            "desk.session.revoke",
+            json!({ "session_id": session_id }),
+        );
+        assert_eq!(revoked["result"]["revoked"], true);
+
+        let list = rpc_call(addr, &token, 7, "desk.session.list", json!({}));
+        assert_eq!(list["result"]["sessions"].as_array().map(Vec::len), Some(0));
+        assert_eq!(list["result"]["sessions_active"], 0);
+        let doctor = rpc_call(addr, &token, 8, "desk.doctor", json!({}));
+        assert_eq!(doctor["result"]["sessions_active"], 0);
+
+        // Unauthenticated callers cannot list sessions.
+        let (st, _) = raw_http(
+            addr,
+            "POST",
+            "/rpc",
+            None,
+            Some(r#"{"jsonrpc":"2.0","id":9,"method":"desk.session.list"}"#),
+        );
+        assert_eq!(st, 401);
+
+        gw.shutdown();
+    }
+
+    #[test]
+    fn expired_sessions_are_not_counted_as_active() {
+        let mut gw = spawn_test_gateway();
+        let addr = gw.addr();
+        let token = gw.token().to_string();
+
+        // Minimum allowed TTL is 30 seconds.
+        let created = rpc_call(
+            addr,
+            &token,
+            1,
+            "desk.session.create",
+            json!({ "caller": "expiry-test", "ttl_seconds": 30 }),
+        );
+        assert!(created["result"]["session_id"].is_string());
+        let doctor = rpc_call(addr, &token, 2, "desk.doctor", json!({}));
+        assert_eq!(doctor["result"]["sessions_active"], 1);
+
+        thread::sleep(Duration::from_secs(31));
+
+        let doctor = rpc_call(addr, &token, 3, "desk.doctor", json!({}));
+        assert_eq!(doctor["result"]["sessions_active"], 0);
+        let list = rpc_call(addr, &token, 4, "desk.session.list", json!({}));
+        assert_eq!(list["result"]["sessions"].as_array().map(Vec::len), Some(0));
+
+        gw.shutdown();
+    }
 }

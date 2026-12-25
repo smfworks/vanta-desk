@@ -63,6 +63,7 @@ pub fn dispatch_rpc<A: ComputerAdapter>(state: &mut GatewayState<A>, body: &[u8]
     match method {
         "desk.doctor" => handle_doctor(state, id),
         "desk.session.create" => handle_session_create(state, id, &params),
+        "desk.session.list" => handle_session_list(state, id),
         "desk.session.revoke" => handle_session_revoke(state, id, &params),
         "desk.observe" => handle_observe(state, id, &params),
         "desk.act" => handle_act(state, id, &params),
@@ -84,12 +85,7 @@ fn handle_doctor<A: ComputerAdapter>(state: &GatewayState<A>, id: Value) -> Valu
         .values()
         .filter(|c| c.status == ApprovalStatus::Pending)
         .count();
-    let sessions_active = state
-        .runtime
-        .journal()
-        .list_sessions()
-        .map(|rows| rows.into_iter().filter(|r| r.revoked_at.is_none()).count())
-        .unwrap_or(0);
+    let sessions_active = state.runtime.active_sessions().len();
 
     rpc_ok(
         id,
@@ -203,6 +199,35 @@ fn handle_session_create<A: ComputerAdapter>(
             Some(json!({ "desk_code": e.code().as_str() })),
         ),
     }
+}
+
+/// Lists currently active sessions without exposing bearer tokens or token hashes.
+fn handle_session_list<A: ComputerAdapter>(state: &GatewayState<A>, id: Value) -> Value {
+    let active = state.runtime.active_sessions();
+    let sessions: Vec<Value> = active
+        .iter()
+        .map(|session| {
+            let scopes: std::collections::BTreeMap<&'static str, vanta_desk_protocol::ScopeState> =
+                session
+                    .scopes
+                    .iter()
+                    .map(|(scope, scope_state)| (scope.as_str(), *scope_state))
+                    .collect();
+            json!({
+                "session_id": session.session_id,
+                "caller": session.caller,
+                "scopes": scopes,
+                "expires_at": session.expires_at,
+            })
+        })
+        .collect();
+    rpc_ok(
+        id,
+        json!({
+            "sessions": sessions,
+            "sessions_active": active.len(),
+        }),
+    )
 }
 
 fn handle_session_revoke<A: ComputerAdapter>(
