@@ -1,12 +1,14 @@
-//! Linux Computer-plane adapter for Vanta Desk: Wayland portals (`zbus`), X11 (`x11rb`),
-//! and AT-SPI2 accessibility trees.
+//! Linux Computer-plane adapter for Vanta Desk: Wayland (portals, PipeWire, Hyprland IPC,
+//! wlroots `grim`, opt-in `/dev/uinput`), X11 (`x11rb`), and AT-SPI2 accessibility trees.
 //!
 //! Pure-Rust dependencies only so all 6 CI targets compile cleanly without native C dev headers.
 
 pub mod atspi;
 pub mod conformance_linux;
+pub mod hyprland;
 pub mod probe;
 pub mod sensitive;
+pub mod uinput;
 pub mod wayland;
 pub mod x11;
 
@@ -15,7 +17,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use vanta_desk_core::{ActionExecution, ComputerAdapter, DeskError};
 use vanta_desk_protocol::{
-    ActionRequest, ActionTarget, AxNode, BackendKind, CoordinateSpace, ErrorCode, Observation,
+    ActionRequest, ActionTarget, AxNode, BackendKind, CoordinateSpace, ErrorCode, Observation, Rect,
 };
 
 use crate::atspi::{find_node_by_ref, hit_test_point, rect_center};
@@ -29,7 +31,7 @@ pub enum LinuxBackendPreference {
     /// Wayland-first with X11 fallback based on `LinuxSessionProbe`.
     #[default]
     Auto,
-    /// Force Wayland portal backend only.
+    /// Force Wayland backend only.
     WaylandOnly,
     /// Force X11 backend only.
     X11Only,
@@ -41,7 +43,7 @@ pub struct LinuxAdapterConfig {
     pub preference: LinuxBackendPreference,
     /// Optional explicit X11 display override (e.g. `":99"`).
     pub x11_display: Option<String>,
-    /// Wayland portal and opt-in uinput settings.
+    /// Wayland portal, wlroots capture, and opt-in uinput settings.
     pub wayland: WaylandPortalConfig,
     /// Include base64-encoded PNG inside `Observation.frame.data_base64`.
     pub embed_frame_base64: bool,
@@ -49,17 +51,33 @@ pub struct LinuxAdapterConfig {
     pub enable_atspi: bool,
 }
 
+/// Convenience alias for `LinuxAdapterConfig`.
+pub type LinuxBackendConfig = LinuxAdapterConfig;
+
 impl LinuxAdapterConfig {
-    /// Creates a default config with AT-SPI2 enabled and auto Wayland-first / X11 fallback.
+    /// Creates a default config with AT-SPI2 enabled, auto Wayland-first / X11 fallback,
+    /// wlroots `grim` capture enabled when present, and `uinput` disabled (fail-closed).
     #[must_use]
     pub fn with_defaults() -> Self {
         Self {
             preference: LinuxBackendPreference::Auto,
             x11_display: None,
-            wayland: WaylandPortalConfig::default(),
+            wayland: WaylandPortalConfig::with_defaults(),
             embed_frame_base64: false,
             enable_atspi: true,
         }
+    }
+
+    /// Returns whether explicit opt-in `/dev/uinput` injection is enabled.
+    #[must_use]
+    pub const fn allow_uinput(&self) -> bool {
+        self.wayland.uinput_fallback.enabled
+    }
+
+    /// Explicitly opts in or out of `/dev/uinput` injection on Wayland compositors without
+    /// `org.freedesktop.portal.RemoteDesktop`.
+    pub fn set_allow_uinput(&mut self, allow: bool) {
+        self.wayland.uinput_fallback.enabled = allow;
     }
 }
 
@@ -149,6 +167,8 @@ pub struct LinuxComputerAdapter {
     probe: LinuxSessionProbe,
     selected: BackendKind,
     last_observation: Mutex<Option<Observation>>,
+    #[cfg(target_os = "linux")]
+    wayland_backend: Mutex<Option<crate::wayland::WaylandBackend>>,
 }
 
 impl std::fmt::Debug for LinuxComputerAdapter {
@@ -190,6 +210,8 @@ impl LinuxComputerAdapter {
             probe,
             selected,
             last_observation: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            wayland_backend: Mutex::new(None),
         })
     }
 
@@ -219,21 +241,17 @@ impl LinuxComputerAdapter {
                     Ok((obs, png_bytes))
                 }
                 BackendKind::WaylandPortal => {
-                    if self.probe.portal.screen_cast_version.is_none() {
-                        return Err(DeskError::protocol(
-                            ErrorCode::DeskBackendUnavailable,
-                            "Wayland ScreenCast portal is not reachable over D-Bus",
-                        ));
-                    }
-                    // Verify portal session creation is reachable; PipeWire stream frame pump
-                    // requires an interactive portal consent/restore token on a live desktop.
-                    let client = crate::wayland::PortalClient::connect()?;
-                    let tok = format!("vanta_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-                    let _req = client.screen_cast_create_session(&tok, &format!("ses_{tok}"))?;
-                    Err(DeskError::protocol(
-                        ErrorCode::DeskPermissionMissing,
-                        "Wayland ScreenCast portal reached; interactive PipeWire stream consent or saved restore_token is required on a live Wayland desktop (see docs/LINUX-COMPAT.md)",
-                    ))
+                    let mut guard = self.wayland_backend.lock().expect("wayland lock");
+                    let wl = guard.get_or_insert_with(|| {
+                        crate::wayland::WaylandBackend::new(
+                            self.probe.clone(),
+                            self.config.wayland.clone(),
+                        )
+                    });
+                    let (obs, png_bytes) =
+                        wl.observe_with_png(session_id, ax_tree, self.config.embed_frame_base64)?;
+                    *self.last_observation.lock().expect("obs lock") = Some(obs.clone());
+                    Ok((obs, png_bytes))
                 }
                 other => Err(DeskError::protocol(
                     ErrorCode::DeskBackendUnavailable,
@@ -248,6 +266,41 @@ impl LinuxComputerAdapter {
                 ErrorCode::DeskBackendUnavailable,
                 "LinuxComputerAdapter is only available on Linux hosts",
             ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_display_bounds(&self) -> Rect {
+        if let Some(obs) = self.last_observation.lock().expect("obs lock").as_ref() {
+            if let Some(disp) = obs
+                .displays
+                .iter()
+                .find(|d| d.primary == Some(true))
+                .or_else(|| obs.displays.first())
+            {
+                return Rect {
+                    x: disp.x,
+                    y: disp.y,
+                    width: disp.width,
+                    height: disp.height,
+                };
+            }
+            if let Some(frame) = &obs.frame {
+                if let (Some(w), Some(h)) = (frame.width, frame.height) {
+                    return Rect {
+                        x: 0,
+                        y: 0,
+                        width: w,
+                        height: h,
+                    };
+                }
+            }
+        }
+        Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
         }
     }
 }
@@ -302,18 +355,29 @@ impl ComputerAdapter for LinuxComputerAdapter {
                     })
                 }
                 BackendKind::WaylandPortal => {
-                    let mode = crate::wayland::validate_wayland_input_readiness(
-                        self.probe.compositor,
-                        &self.probe.portal,
-                        &self.config.wayland,
-                        self.probe.helpers.uinput_accessible,
-                    )?;
-                    Err(DeskError::protocol(
-                        ErrorCode::DeskPermissionMissing,
-                        format!(
-                            "Wayland input mode '{mode}' requires an active consented RemoteDesktop portal session"
-                        ),
-                    ))
+                    let bounds = self.current_display_bounds();
+                    let mut guard = self.wayland_backend.lock().expect("wayland lock");
+                    let wl = guard.get_or_insert_with(|| {
+                        crate::wayland::WaylandBackend::new(
+                            self.probe.clone(),
+                            self.config.wayland.clone(),
+                        )
+                    });
+                    wl.dispatch_action(req, resolved_point, bounds)?;
+                    let ax = if self.config.enable_atspi {
+                        crate::atspi::capture_accessibility_tree(
+                            crate::atspi::AtSpiWalkBudget::default(),
+                        )
+                    } else {
+                        None
+                    };
+                    let (post_obs, _) =
+                        wl.observe_with_png("post", ax, self.config.embed_frame_base64)?;
+                    *self.last_observation.lock().expect("obs lock") = Some(post_obs.clone());
+                    Ok(ActionExecution {
+                        hit_element,
+                        post_observation: Some(post_obs),
+                    })
                 }
                 other => Err(DeskError::protocol(
                     ErrorCode::DeskBackendUnavailable,
@@ -334,12 +398,20 @@ impl ComputerAdapter for LinuxComputerAdapter {
     fn release_all(&self) -> Result<(), DeskError> {
         #[cfg(target_os = "linux")]
         {
-            if self.selected == BackendKind::X11 {
-                let x11 =
-                    crate::x11::live::X11Backend::connect(self.config.x11_display.as_deref())?;
-                return x11.release_all();
+            match self.selected {
+                BackendKind::X11 => {
+                    let x11 =
+                        crate::x11::live::X11Backend::connect(self.config.x11_display.as_deref())?;
+                    x11.release_all()
+                }
+                BackendKind::WaylandPortal => {
+                    if let Some(wl) = self.wayland_backend.lock().expect("wayland lock").as_mut() {
+                        return wl.release_all();
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
             }
-            Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {

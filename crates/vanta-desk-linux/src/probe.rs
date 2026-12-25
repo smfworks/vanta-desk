@@ -114,6 +114,8 @@ pub struct AtSpiStatus {
 /// Optional external Linux desktop helpers found on `PATH` or `/dev`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperTools {
+    pub hyprland_ipc: bool,
+    pub gstreamer_pipewire: bool,
     pub grim: bool,
     pub ydotool: bool,
     pub wtype: bool,
@@ -167,6 +169,29 @@ impl LinuxSessionProbe {
                         "Wayland session detected ({}) with xdg-desktop-portal ScreenCast v{}",
                         compositor.as_str(),
                         portal.screen_cast_version.unwrap_or(0)
+                    ),
+                )
+            } else if matches!(
+                compositor,
+                LinuxCompositor::Hyprland | LinuxCompositor::SwayWlroots
+            ) && helpers.grim
+            {
+                if portal.remote_desktop_version.is_none() {
+                    warnings.push(format!(
+                        "{}: native grim capture is available, but RemoteDesktop portal was not detected; Wayland input requires either a RemoteDesktop-capable portal or explicit opt-in uinput.",
+                        compositor.as_str(),
+                    ));
+                }
+                (
+                    RecommendedBackend::WaylandPortal,
+                    format!(
+                        "Wayland session detected ({}) with wlroots grim capture{}",
+                        compositor.as_str(),
+                        if helpers.hyprland_ipc {
+                            " + Hyprland IPC"
+                        } else {
+                            ""
+                        }
                     ),
                 )
             } else if has_x11 {
@@ -301,7 +326,17 @@ fn probe_helpers() -> HelperTools {
         .write(true)
         .open("/dev/uinput")
         .is_ok();
+    let gstreamer_pipewire = has_bin("gst-launch-1.0")
+        && (!has_bin("gst-inspect-1.0")
+            || std::process::Command::new("gst-inspect-1.0")
+                .arg("pipewiresrc")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()));
     HelperTools {
+        hyprland_ipc: crate::hyprland::is_hyprland_ipc_available(),
+        gstreamer_pipewire,
         grim: has_bin("grim"),
         ydotool: has_bin("ydotool"),
         wtype: has_bin("wtype"),
