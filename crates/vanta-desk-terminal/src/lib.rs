@@ -80,8 +80,66 @@ struct ExecArgs {
 
 struct CaptureState {
     bytes: Vec<u8>,
+    /// Set when output beyond the capture limit (cap + secret overlap) was dropped.
     truncated: bool,
     total_offset: usize,
+}
+
+/// Longest suffix of DATA that is a proper prefix of any secret.
+///
+/// Streaming redaction holds this many trailing bytes back so a secret split
+/// across two reads is never emitted in pieces.
+fn partial_secret_suffix_len(data: &[u8], secrets: &[SecretValue]) -> usize {
+    let longest = secrets.iter().map(|s| s.expose().len()).max().unwrap_or(0);
+    let max_k = longest.saturating_sub(1).min(data.len());
+    for k in (1..=max_k).rev() {
+        let tail = &data[data.len() - k..];
+        if secrets
+            .iter()
+            .any(|s| s.expose().len() > k && s.expose().as_bytes().starts_with(tail))
+        {
+            return k;
+        }
+    }
+    0
+}
+
+const MARKER: &str = "[REDACTED]";
+
+/// Truncates TEXT to at most MAX_BYTES, never cutting inside a UTF-8
+/// character or inside a redaction marker.
+fn truncate_redacted(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // If the cut lands inside a marker, drop the partial marker entirely.
+    if let Some(start) = text[..end].rfind('[') {
+        let frag = &text[start..end];
+        if frag.len() < MARKER.len() && MARKER.starts_with(frag) {
+            end = start;
+        }
+    }
+    &text[..end]
+}
+
+/// Finalizes captured output: redacts secrets over the full capture (including
+/// the overlap kept past the cap), then applies the byte cap.
+fn finalize_output(
+    raw_bytes: &[u8],
+    discarded: bool,
+    max_bytes: usize,
+    secrets: &[SecretValue],
+) -> (String, bool) {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let refs: Vec<&SecretValue> = secrets.iter().collect();
+    let redacted = redact_secrets(&raw, &refs);
+    let capped = truncate_redacted(&redacted, max_bytes);
+    let truncated = discarded || capped.len() < redacted.len();
+    (capped.to_string(), truncated)
 }
 
 /// Cross-platform PTY/ConPTY implementation of [`TerminalAdapter`].
@@ -284,11 +342,39 @@ impl PtyTerminalAdapter {
         }));
         let capture_bg = Arc::clone(&capture);
         let max_bytes = self.policy.max_output_bytes;
+        // Keep up to (longest secret - 1) bytes past the cap so a secret that
+        // straddles the cap can still be matched and redacted in full.
+        let overlap = self
+            .policy
+            .redact_values
+            .iter()
+            .map(|s| s.expose().len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let capture_limit = max_bytes.saturating_add(overlap);
         let cb = self.on_chunk.clone();
         let redact_bg = self.policy.redact_values.clone();
 
         let reader_handle = thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            // Bytes read but held back from the streaming callback until it is
+            // certain they are not the leading part of a split secret.
+            let mut pending: Vec<u8> = Vec::new();
+            let mut pending_offset = 0usize;
+            let emit = |callback: &ChunkCallback, offset: usize, bytes: &[u8]| {
+                if bytes.is_empty() {
+                    return;
+                }
+                let raw_text = String::from_utf8_lossy(bytes);
+                let refs: Vec<&SecretValue> = redact_bg.iter().collect();
+                let safe = redact_secrets(&raw_text, &refs);
+                callback(OutputChunk {
+                    offset,
+                    data: safe,
+                    timestamp_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
+            };
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -301,7 +387,7 @@ impl PtyTerminalAdapter {
                             };
                             let offset = guard.total_offset;
                             guard.total_offset = guard.total_offset.saturating_add(n);
-                            let remaining = max_bytes.saturating_sub(guard.bytes.len());
+                            let remaining = capture_limit.saturating_sub(guard.bytes.len());
                             if remaining > 0 {
                                 let take = remaining.min(n);
                                 guard.bytes.extend_from_slice(&slice[..take]);
@@ -314,19 +400,22 @@ impl PtyTerminalAdapter {
                             offset
                         };
                         if let Some(ref callback) = cb {
-                            let raw_text = String::from_utf8_lossy(slice);
-                            let refs: Vec<&SecretValue> = redact_bg.iter().collect();
-                            let safe = redact_secrets(&raw_text, &refs);
-                            callback(OutputChunk {
-                                offset: chunk_offset,
-                                data: safe,
-                                timestamp_ms: u64::try_from(start.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX),
-                            });
+                            if pending.is_empty() {
+                                pending_offset = chunk_offset;
+                            }
+                            pending.extend_from_slice(slice);
+                            let hold = partial_secret_suffix_len(&pending, &redact_bg);
+                            let emit_len = pending.len() - hold;
+                            emit(callback, pending_offset, &pending[..emit_len]);
+                            pending.drain(..emit_len);
+                            pending_offset = pending_offset.saturating_add(emit_len);
                         }
                     }
                     Err(_) => break,
                 }
+            }
+            if let Some(ref callback) = cb {
+                emit(callback, pending_offset, &pending);
             }
         });
 
@@ -381,9 +470,12 @@ impl PtyTerminalAdapter {
             Ok(g) => (g.bytes.clone(), g.truncated),
             Err(_) => (Vec::new(), false),
         };
-        let raw_stdout = String::from_utf8_lossy(&raw_bytes).into_owned();
-        let secret_refs: Vec<&SecretValue> = self.policy.redact_values.iter().collect();
-        let stdout = redact_secrets(&raw_stdout, &secret_refs);
+        let (stdout, truncated) = finalize_output(
+            &raw_bytes,
+            truncated,
+            self.policy.max_output_bytes,
+            &self.policy.redact_values,
+        );
 
         Ok(TerminalOutput {
             exit_code,
@@ -579,22 +671,21 @@ mod tests {
     }
 
     #[test]
-    fn caps_output_and_redacts_canary_secret() {
+    fn redacts_canary_secret() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut policy = TerminalPolicy::new(vec![dir.path().to_path_buf()]);
-        policy.max_output_bytes = 64;
         policy
             .redact_values
             .push(SecretValue::new("CANARY_SECRET_XYZ"));
         let adapter = PtyTerminalAdapter::new(policy);
 
         let req = shell_args(
-            "echo token=CANARY_SECRET_XYZ_and_more_padding_0123456789_0123456789_0123456789",
+            "echo token=CANARY_SECRET_XYZ",
             Some(dir.path()),
             Some(5_000),
         );
         let out = adapter.exec(&req).expect("exec canary");
-        assert!(out.truncated);
+        assert!(!out.truncated);
         assert!(
             !out.stdout.contains("CANARY_SECRET_XYZ"),
             "canary leaked: {:?}",
@@ -605,5 +696,77 @@ mod tests {
             "expected redaction: {:?}",
             out.stdout
         );
+    }
+
+    #[test]
+    fn caps_large_output_and_never_leaks_canary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut policy = TerminalPolicy::new(vec![dir.path().to_path_buf()]);
+        policy.max_output_bytes = 64;
+        policy
+            .redact_values
+            .push(SecretValue::new("CANARY_SECRET_XYZ"));
+        let adapter = PtyTerminalAdapter::new(policy);
+
+        // Long output that mentions the canary. Windows ConPTY prepends control
+        // sequences and a prompt, so the canary may fall outside the first 64
+        // bytes there; wherever it lands, the capped result must stay bounded
+        // and secret-free.
+        let req = shell_args(
+            "echo token=CANARY_SECRET_XYZ_and_more_padding_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789",
+            Some(dir.path()),
+            Some(5_000),
+        );
+        let out = adapter.exec(&req).expect("exec canary");
+        assert!(out.truncated);
+        assert!(
+            out.stdout.len() <= 64,
+            "len {}: {:?}",
+            out.stdout.len(),
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("CANARY_SECRET_XYZ"),
+            "canary leaked: {:?}",
+            out.stdout
+        );
+    }
+
+    #[test]
+    fn finalize_redacts_secret_straddling_the_cap() {
+        let secrets = vec![SecretValue::new("CANARY_SECRET_XYZ")];
+        // Cap falls in the middle of the secret.
+        let raw = b"0123456789CANARY_SECRET_XYZtail";
+        let (out, truncated) = finalize_output(raw, false, 16, &secrets);
+        assert!(truncated);
+        assert!(!out.contains("CANARY"), "partial secret leaked: {out:?}");
+        assert!(out.len() <= 16);
+
+        // Nothing dropped and under the cap: not truncated.
+        let (out2, truncated2) = finalize_output(b"abc CANARY_SECRET_XYZ", false, 64, &secrets);
+        assert!(!truncated2);
+        assert_eq!(out2, "abc [REDACTED]");
+
+        // Discarded bytes beyond the overlap always mark truncation.
+        let (_, truncated3) = finalize_output(b"short", true, 64, &secrets);
+        assert!(truncated3);
+    }
+
+    #[test]
+    fn truncate_never_splits_redaction_marker() {
+        assert_eq!(truncate_redacted("abc[REDACTED]xyz", 6), "abc");
+        assert_eq!(truncate_redacted("abc[REDACTED]xyz", 13), "abc[REDACTED]");
+        assert_eq!(truncate_redacted("abcdef", 3), "abc");
+        assert_eq!(truncate_redacted("a\u{e9}bc", 2), "a");
+    }
+
+    #[test]
+    fn partial_suffix_detects_split_secret_prefix() {
+        let secrets = vec![SecretValue::new("CANARY")];
+        assert_eq!(partial_secret_suffix_len(b"hello CAN", &secrets), 3);
+        assert_eq!(partial_secret_suffix_len(b"hello CANARY", &secrets), 0);
+        assert_eq!(partial_secret_suffix_len(b"hello", &secrets), 0);
+        assert_eq!(partial_secret_suffix_len(b"C", &secrets), 1);
+        assert_eq!(partial_secret_suffix_len(b"xyz", &[]), 0);
     }
 }
