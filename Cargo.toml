@@ -13,6 +13,8 @@ members = [
     "crates/vanta-desk-router",
     "crates/vanta-desk-agent",
     "crates/vanta-desk-mcp",
+    "crates/vanta-desk-gateway",
+    "crates/vanta-desk-bench",
     "crates/vanta-desk-mock",
     "crates/vanta-desk",
 ]
@@ -59,4 +61,6 @@ vanta-desk-browser = { path = "crates/vanta-desk-browser" }
 vanta-desk-router = { path = "crates/vanta-desk-router" }
 vanta-desk-agent = { path = "crates/vanta-desk-agent" }
 vanta-desk-mcp = { path = "crates/vanta-desk-mcp" }
+vanta-desk-gateway = { path = "crates/vanta-desk-gateway" }
+vanta-desk-bench = { path = "crates/vanta-desk-bench" }
 vanta-desk-mock = { path = "crates/vanta-desk-mock" }

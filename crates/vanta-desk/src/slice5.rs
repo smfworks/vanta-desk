@@ -57,6 +57,7 @@ pub fn run_browser_probe(endpoint: &str, allow_non_loopback: bool) -> ExitCode {
 }
 
 /// Runs `vanta-desk mcp serve` over newline-delimited JSON-RPC 2.0 on stdin/stdout.
+#[allow(clippy::too_many_arguments)]
 pub fn run_mcp_serve(
     audit_db: Option<&Path>,
     allow_read_only: bool,
@@ -65,6 +66,7 @@ pub fn run_mcp_serve(
     allow_terminal: bool,
     allow_browser: bool,
     browser_endpoint: Option<&str>,
+    use_mock: bool,
 ) -> ExitCode {
     let journal = match audit_db {
         Some(path) => match ActionJournal::open(path) {
@@ -83,8 +85,10 @@ pub fn run_mcp_serve(
         },
     };
 
+    let adapter = crate::adapter::NativeComputerAdapter::select(use_mock);
+    eprintln!("vanta-desk mcp serve: adapter={}", adapter.label());
     let mut runtime = DeskRuntime::new(
-        MockComputerAdapter::new(),
+        adapter,
         journal,
         ApprovalAuthority::new([0x77u8; 32]),
         FreshnessPolicy::default(),

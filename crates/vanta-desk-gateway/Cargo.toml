@@ -1,0 +1,24 @@
+[package]
+name = "vanta-desk-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust vanta.desk/v1 loopback HTTP/1.1 + SSE gateway daemon with Live View and Approval Cards"
+
+[dependencies]
+chrono.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-journal.workspace = true
+vanta-desk-protocol.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+vanta-desk-mock.workspace = true

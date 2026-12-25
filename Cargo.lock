@@ -1996,8 +1996,10 @@ dependencies = [
  "serde_json",
  "uuid",
  "vanta-desk-agent",
+ "vanta-desk-bench",
  "vanta-desk-browser",
  "vanta-desk-core",
+ "vanta-desk-gateway",
  "vanta-desk-journal",
  "vanta-desk-linux",
  "vanta-desk-macos",
@@ -2025,6 +2027,25 @@ dependencies = [
  "vanta-desk-protocol",
  "vanta-desk-router",
  "vanta-desk-secrets",
+]
+
+[[package]]
+name = "vanta-desk-bench"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vanta-desk-agent",
+ "vanta-desk-browser",
+ "vanta-desk-core",
+ "vanta-desk-journal",
+ "vanta-desk-mock",
+ "vanta-desk-protocol",
+ "vanta-desk-router",
+ "vanta-desk-secrets",
+ "vanta-desk-terminal",
 ]
 
 [[package]]
@@ -2060,6 +2081,24 @@ dependencies = [
  "uuid",
  "vanta-desk-journal",
  "vanta-desk-protocol",
+]
+
+[[package]]
+name = "vanta-desk-gateway"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "uuid",
+ "vanta-desk-core",
+ "vanta-desk-journal",
+ "vanta-desk-mock",
+ "vanta-desk-protocol",
+ "zeroize",
 ]
 
 [[package]]
