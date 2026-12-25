@@ -1998,6 +1998,7 @@ dependencies = [
  "vanta-desk-core",
  "vanta-desk-journal",
  "vanta-desk-linux",
+ "vanta-desk-macos",
  "vanta-desk-mock",
  "vanta-desk-protocol",
  "vanta-desk-secrets",
@@ -2050,6 +2051,21 @@ dependencies = [
  "vanta-desk-protocol",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "vanta-desk-macos"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "vanta-desk-core",
+ "vanta-desk-protocol",
 ]
 
 [[package]]

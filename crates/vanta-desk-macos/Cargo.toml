@@ -1,0 +1,21 @@
+[package]
+name = "vanta-desk-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "macOS Computer plane adapter for Vanta Desk (CoreGraphics, ScreenCaptureKit/screencapture, AXUIElement, and CGEvent)"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-protocol.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile.workspace = true

@@ -7,6 +7,7 @@ members = [
     "crates/vanta-desk-core",
     "crates/vanta-desk-terminal",
     "crates/vanta-desk-linux",
+    "crates/vanta-desk-macos",
     "crates/vanta-desk-mock",
     "crates/vanta-desk",
 ]
@@ -47,4 +48,5 @@ vanta-desk-secrets = { path = "crates/vanta-desk-secrets" }
 vanta-desk-core = { path = "crates/vanta-desk-core" }
 vanta-desk-terminal = { path = "crates/vanta-desk-terminal" }
 vanta-desk-linux = { path = "crates/vanta-desk-linux" }
+vanta-desk-macos = { path = "crates/vanta-desk-macos" }
 vanta-desk-mock = { path = "crates/vanta-desk-mock" }
