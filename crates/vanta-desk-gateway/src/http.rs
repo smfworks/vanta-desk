@@ -122,7 +122,7 @@ pub fn write_http_response(
     body: &[u8],
 ) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status_code} {reason}\r\n         Content-Type: {content_type}\r\n         Content-Length: {}\r\n         Cache-Control: no-store\r\n         X-Content-Type-Options: nosniff\r\n         Connection: close\r\n\r\n",
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -132,7 +132,7 @@ pub fn write_http_response(
 
 /// Writes HTTP/1.1 response headers for a Server-Sent Events (SSE) stream.
 pub fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
-    let header = "HTTP/1.1 200 OK\r\n        Content-Type: text/event-stream; charset=utf-8\r\n        Cache-Control: no-store\r\n        X-Content-Type-Options: nosniff\r\n        Connection: keep-alive\r\n\r\n";
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n";
     stream.write_all(header.as_bytes())?;
     stream.flush()
 }
