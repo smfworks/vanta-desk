@@ -238,7 +238,7 @@ mod win32_capture {
             let dpi = if hdc.is_null() {
                 WINDOWS_DEFAULT_DPI
             } else {
-                let d = GetDeviceCaps(hdc, LOGPIXELSX);
+                let d = GetDeviceCaps(hdc, LOGPIXELSX as i32);
                 let _ = ReleaseDC(null_mut(), hdc);
                 if d > 0 { d as u32 } else { WINDOWS_DEFAULT_DPI }
             };
