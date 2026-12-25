@@ -423,6 +423,7 @@ pub fn generate_session_token() -> Result<String, DeskError> {
 pub struct DeskRuntime<A: ComputerAdapter> {
     adapter: A,
     terminal: Option<Box<dyn TerminalAdapter>>,
+    browser: Option<Box<dyn BrowserAdapter>>,
     journal: ActionJournal,
     approvals: ApprovalAuthority,
     freshness_policy: FreshnessPolicy,
@@ -445,6 +446,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
         Self {
             adapter,
             terminal: None,
+            browser: None,
             journal,
             approvals,
             freshness_policy,
@@ -466,6 +468,18 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
     /// Replaces or sets the Terminal plane adapter on an existing runtime.
     pub fn set_terminal_adapter(&mut self, adapter: impl TerminalAdapter + 'static) {
         self.terminal = Some(Box::new(adapter));
+    }
+
+    /// Attaches a Browser plane adapter (direct CDP) to the runtime.
+    #[must_use]
+    pub fn with_browser_adapter(mut self, adapter: impl BrowserAdapter + 'static) -> Self {
+        self.browser = Some(Box::new(adapter));
+        self
+    }
+
+    /// Replaces or sets the Browser plane adapter on an existing runtime.
+    pub fn set_browser_adapter(&mut self, adapter: impl BrowserAdapter + 'static) {
+        self.browser = Some(Box::new(adapter));
     }
 
     /// Issues a new capability-scoped session with a random bearer token.
@@ -783,6 +797,52 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
         Ok(obs)
     }
 
+    /// Captures and caches a fresh Browser-plane observation for `session_id`.
+    pub fn observe_browser(&mut self, session_id: &str) -> Result<Observation, DeskError> {
+        let session = self.validate_session(session_id)?;
+        let caller = session.caller.clone();
+        if session.scope_state(CapabilityScope::DeskBrowserControl) == ScopeState::Off
+            && session.scope_state(CapabilityScope::DeskBrowserNavigate) == ScopeState::Off
+        {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskScopeDenied,
+                "browser scopes are Off",
+            ));
+        }
+        let Some(browser) = self.browser.as_deref() else {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskBackendUnavailable,
+                "browser adapter not configured",
+            ));
+        };
+        let obs = browser.observe_browser(session_id)?;
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: session_id.to_string(),
+            caller,
+            bot_id: None,
+            event_type: AuditEventType::Observe,
+            plane: Some(AuditPlane::Browser),
+            action_type: None,
+            scope: Some(CapabilityScope::DeskBrowserControl.as_str().to_string()),
+            outcome: AuditOutcome::Allow,
+            code: None,
+            reason: Some("browser observation captured".to_string()),
+            action_id: None,
+            observation_id: Some(obs.observation_id.clone()),
+            args_sha256: None,
+            evidence_sha256: Some(obs.screen_hash.clone()),
+        })?;
+        self.observations
+            .insert(obs.observation_id.clone(), obs.clone());
+        Ok(obs)
+    }
+
+    /// Returns a previously recorded observation by id, if present.
+    #[must_use]
+    pub fn get_observation(&self, observation_id: &str) -> Option<&Observation> {
+        self.observations.get(observation_id)
+    }
+
     /// Evaluates policy, freshness, and approvals, journals intent before dispatch, and executes `req`.
     pub fn act(
         &mut self,
@@ -920,7 +980,22 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                 ));
             };
 
-            let current = self.adapter.observe(session_id)?;
+            let current = if req.plane == Plane::Browser {
+                let Some(browser) = self.browser.as_deref() else {
+                    return Ok(self.denied_result(
+                        req,
+                        &scope_name,
+                        &args_sha,
+                        ActionState::Failed,
+                        ErrorCode::DeskBackendUnavailable,
+                        "browser adapter not configured",
+                        None,
+                    ));
+                };
+                browser.observe_browser(session_id)?
+            } else {
+                self.adapter.observe(session_id)?
+            };
             if let Err(code) = verify_observation_freshness(
                 &cited,
                 &current,
@@ -1179,6 +1254,114 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                     return Err(err);
                 }
             }
+        }
+
+        // Dispatch to Browser plane adapter when Plane::Browser
+        if req.plane == Plane::Browser {
+            let Some(browser) = self.browser.as_deref() else {
+                self.journal
+                    .record_result(&req.action_id, JournalStatus::Failed, None)?;
+                return Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    ActionState::Failed,
+                    ErrorCode::DeskBackendUnavailable,
+                    "browser adapter not configured",
+                    None,
+                ));
+            };
+            return match browser.execute_browser_action(req) {
+                Ok(exec) => {
+                    let evidence_hash = exec
+                        .post_observation
+                        .as_ref()
+                        .map(|o| o.screen_hash.clone());
+                    if let Some(post) = &exec.post_observation {
+                        self.observations
+                            .insert(post.observation_id.clone(), post.clone());
+                    }
+                    let audit = self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: session_id.to_string(),
+                        caller: session.caller.clone(),
+                        bot_id: None,
+                        event_type: AuditEventType::ActionFinished,
+                        plane: Some(AuditPlane::Browser),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::Allow,
+                        code: None,
+                        reason: req.reason.clone(),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: req.observation_id.clone(),
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: evidence_hash,
+                    })?;
+                    let result = ActionResult {
+                        action_id: req.action_id.clone(),
+                        state: ActionState::Succeeded,
+                        decision: PolicyDecision::Allow,
+                        scope: Some(scope_name),
+                        approval_id: None,
+                        args_sha256: Some(args_sha),
+                        hit_element: exec.hit_element,
+                        pre_observation_id: req.observation_id.clone(),
+                        post_observation: exec.post_observation,
+                        terminal: None,
+                        reconciliation: None,
+                        error: None,
+                        audit_entry_hash: Some(audit.entry_hash),
+                    };
+                    let serialized =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+                    self.journal.record_result(
+                        &req.action_id,
+                        JournalStatus::Succeeded,
+                        Some(&serialized),
+                    )?;
+                    Ok(result)
+                }
+                Err(DeskError::Protocol { code, message }) => {
+                    let audit = self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: session_id.to_string(),
+                        caller: session.caller.clone(),
+                        bot_id: None,
+                        event_type: AuditEventType::ActionFinished,
+                        plane: Some(AuditPlane::Browser),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::Block,
+                        code: Some(code.as_str().to_string()),
+                        reason: Some(message.clone()),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: req.observation_id.clone(),
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: None,
+                    })?;
+                    let result = self.denied_result(
+                        req,
+                        &scope_name,
+                        &args_sha,
+                        ActionState::Denied,
+                        code,
+                        &message,
+                        Some(audit.entry_hash),
+                    );
+                    let serialized =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+                    self.journal.record_result(
+                        &req.action_id,
+                        JournalStatus::Failed,
+                        Some(&serialized),
+                    )?;
+                    Ok(result)
+                }
+                Err(err) => {
+                    self.journal
+                        .record_result(&req.action_id, JournalStatus::Failed, None)?;
+                    Err(err)
+                }
+            };
         }
 
         // Dispatch to platform adapter

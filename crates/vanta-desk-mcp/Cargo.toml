@@ -1,0 +1,22 @@
+[package]
+name = "vanta-desk-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Standards-compliant MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for Vanta Desk"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-journal.workspace = true
+vanta-desk-protocol.workspace = true
+vanta-desk-secrets.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+vanta-desk-mock.workspace = true

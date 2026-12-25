@@ -1,0 +1,23 @@
+[package]
+name = "vanta-desk-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Evidence-gated Observe -> Plan -> Policy -> Approve -> Act -> Verify agent loop for Vanta Desk"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-journal.workspace = true
+vanta-desk-protocol.workspace = true
+vanta-desk-router.workspace = true
+vanta-desk-secrets.workspace = true
+
+[dev-dependencies]
+vanta-desk-mock.workspace = true
