@@ -1995,15 +1995,54 @@ dependencies = [
  "clap",
  "serde_json",
  "uuid",
+ "vanta-desk-agent",
+ "vanta-desk-browser",
  "vanta-desk-core",
  "vanta-desk-journal",
  "vanta-desk-linux",
  "vanta-desk-macos",
+ "vanta-desk-mcp",
  "vanta-desk-mock",
  "vanta-desk-protocol",
+ "vanta-desk-router",
  "vanta-desk-secrets",
  "vanta-desk-terminal",
  "vanta-desk-windows",
+]
+
+[[package]]
+name = "vanta-desk-agent"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "uuid",
+ "vanta-desk-core",
+ "vanta-desk-journal",
+ "vanta-desk-mock",
+ "vanta-desk-protocol",
+ "vanta-desk-router",
+ "vanta-desk-secrets",
+]
+
+[[package]]
+name = "vanta-desk-browser"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "png",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+ "uuid",
+ "vanta-desk-core",
+ "vanta-desk-protocol",
 ]
 
 [[package]]
@@ -2070,6 +2109,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanta-desk-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "uuid",
+ "vanta-desk-core",
+ "vanta-desk-journal",
+ "vanta-desk-mock",
+ "vanta-desk-protocol",
+ "vanta-desk-secrets",
+]
+
+[[package]]
 name = "vanta-desk-mock"
 version = "0.1.0"
 dependencies = [
@@ -2089,6 +2144,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "vanta-desk-router"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "vanta-desk-secrets",
 ]
 
 [[package]]

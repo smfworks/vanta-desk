@@ -1,5 +1,7 @@
 //! Vanta Desk native CLI binary (`vanta-desk`).
 
+mod slice5;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -79,6 +81,87 @@ enum Commands {
         #[command(subcommand)]
         action: TerminalCommands,
     },
+    /// Run the standards-compliant MCP (Model Context Protocol) JSON-RPC 2.0 stdio server.
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommands,
+    },
+    /// Inspect and interact with the Browser CDP plane.
+    Browser {
+        #[command(subcommand)]
+        action: BrowserCommands,
+    },
+    /// Run the evidence-gated Observe -> Plan -> Policy -> Approve -> Act -> Verify agent loop.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommands {
+    /// Serve MCP JSON-RPC 2.0 over stdin/stdout (logs strictly to stderr).
+    Serve {
+        /// Optional SQLite audit/journal database path (uses in-memory DB if omitted).
+        #[arg(long)]
+        audit_db: Option<PathBuf>,
+        /// Allow read-only tools (desk_doctor, desk_audit_verify). Default: true.
+        #[arg(long, default_value_t = true)]
+        allow_read_only: bool,
+        /// Enable Computer-plane observation scope in the MCP session.
+        #[arg(long, default_value_t = false)]
+        allow_observe: bool,
+        /// Enable Computer-plane input scopes in the MCP session (off by default).
+        #[arg(long, default_value_t = false)]
+        allow_computer: bool,
+        /// Enable Terminal-plane execution scope in the MCP session (off by default).
+        #[arg(long, default_value_t = false)]
+        allow_terminal: bool,
+        /// Enable Browser-plane scopes in the MCP session (off by default).
+        #[arg(long, default_value_t = false)]
+        allow_browser: bool,
+        /// Optional loopback CDP HTTP endpoint (e.g. http://127.0.0.1:9222).
+        #[arg(long)]
+        browser_endpoint: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrowserCommands {
+    /// Read-only CDP discovery probe (/json/version and /json/list).
+    Probe {
+        /// Loopback CDP HTTP endpoint (default http://127.0.0.1:9222).
+        #[arg(long, default_value = "http://127.0.0.1:9222")]
+        endpoint: String,
+        /// Explicitly allow non-loopback CDP endpoints (refused by default).
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommands {
+    /// Run the evidence-gated agent loop (use --mock for deterministic offline verification).
+    Run {
+        /// Task goal description.
+        #[arg(long)]
+        goal: String,
+        /// Run deterministic mock dry-run replay without a live model server.
+        #[arg(long, default_value_t = false)]
+        mock: bool,
+        /// OpenAI-compatible chat completions endpoint URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1/chat/completions")]
+        endpoint: String,
+        /// Model name to request from the provider.
+        #[arg(long, default_value = "local-default")]
+        model: String,
+        /// Maximum agent steps before halting.
+        #[arg(long, default_value_t = 10)]
+        max_steps: u32,
+        /// Optional SQLite audit/journal database path.
+        #[arg(long)]
+        audit_db: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -145,6 +228,48 @@ fn main() -> ExitCode {
                 cmd,
             } => run_terminal_exec(&cwd, db.as_deref(), timeout_ms, allow_env, &cmd),
         },
+        Commands::Mcp { action } => match action {
+            McpCommands::Serve {
+                audit_db,
+                allow_read_only,
+                allow_observe,
+                allow_computer,
+                allow_terminal,
+                allow_browser,
+                browser_endpoint,
+            } => slice5::run_mcp_serve(
+                audit_db.as_deref(),
+                allow_read_only,
+                allow_observe,
+                allow_computer,
+                allow_terminal,
+                allow_browser,
+                browser_endpoint.as_deref(),
+            ),
+        },
+        Commands::Browser { action } => match action {
+            BrowserCommands::Probe {
+                endpoint,
+                allow_non_loopback,
+            } => slice5::run_browser_probe(&endpoint, allow_non_loopback),
+        },
+        Commands::Agent { action } => match action {
+            AgentCommands::Run {
+                goal,
+                mock,
+                endpoint,
+                model,
+                max_steps,
+                audit_db,
+            } => slice5::run_agent(
+                &goal,
+                mock,
+                &endpoint,
+                &model,
+                max_steps,
+                audit_db.as_deref(),
+            ),
+        },
     }
 }
 
@@ -155,8 +280,10 @@ fn run_doctor() {
     println!("protocol:  {PROTOCOL_VERSION}");
     println!("os:        {}", env::consts::OS);
     println!("arch:      {}", env::consts::ARCH);
-    println!("slice:     4 (Windows + macOS + Linux Computer planes + Terminal plane)");
+    println!("slice:     5 (Browser CDP + Host Model Router + Evidence-Gated Agent + MCP stdio)");
     println!("terminal:  PTY/ConPTY ready (portable-pty)");
+    println!("browser:   pure-Rust CDP ready (loopback-only default, DOM/PNG redaction)");
+    println!("mcp:       stdio JSON-RPC 2.0 ready (protocol 2024-11-05, 7 tools, fail-closed)");
     println!("keychain:  {}", OsKeychainStore::backend_name());
 
     match env::consts::OS {
@@ -653,6 +780,7 @@ fn run_conformance() -> ExitCode {
     report.cases.extend(run_linux_conformance_checks());
     report.cases.extend(run_macos_conformance_checks());
     report.cases.extend(run_windows_conformance_checks());
+    report.cases.extend(slice5::run_slice5_conformance_cases());
     println!(
         "Vanta Desk Conformance Suite (backend: {}, protocol: {PROTOCOL_VERSION})",
         report.backend
