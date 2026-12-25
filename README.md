@@ -55,11 +55,14 @@ cargo run --bin vanta-desk -- mcp serve
 - `crates/vanta-desk-router` — OpenAI-compatible host model router (local loopback & cloud providers, secret redaction, token/step/latency budgets, 429/5xx retries, mock provider).
 - `crates/vanta-desk-agent` — Evidence-gated Observe -> Plan -> Policy -> Approve -> Act -> Verify agent loop with stale-observation rejection, HITL seam, loop detector, and audit verification.
 - `crates/vanta-desk-mcp` — Standards-compliant MCP JSON-RPC 2.0 stdio server exposing 7 policy-gated Vanta Desk tools.
+- `crates/vanta-desk-gateway` — Pure-Rust `vanta.desk/v1` loopback HTTP/1.1 + SSE gateway daemon with Bearer auth, Live View console, and HITL Approval Cards.
+- `crates/vanta-desk-bench` — Deterministic 6-task cross-platform benchmark harness reporting run count, spread (min/p50/p95/max), and limiter.
 - `crates/vanta-desk-mock` — Deterministic in-memory mock adapter with fault injection for cross-platform testing.
-- `crates/vanta-desk` — Native CLI binary (`version`, `doctor`, `observe`, `conformance`, `audit`, `terminal`, `browser`, `agent`, `mcp`).
+- `crates/vanta-desk` — Native CLI binary (`version`, `doctor`, `observe`, `conformance`, `audit`, `terminal`, `browser`, `agent`, `mcp`, `serve`, `bench`).
 - `schemas/v1/` — Normative JSON Schema Draft 2020-12 definitions.
 - `docs/ARCHITECTURE.md` — Full clean-room architecture specification.
 - `docs/BROWSER-AND-MCP.md` — Browser CDP guardrails, host model router, evidence-gated agent loop, and MCP client integration guide.
+- `docs/RELEASE-AND-INTEGRATION.md` — Vanta Prime `vanta.desk/v1` gateway integration, Live View & Approval Cards, benchmark methodology, and signed release verification.
 
 ## Roadmap
 
@@ -69,7 +72,7 @@ cargo run --bin vanta-desk -- mcp serve
 - **Slice 3 (shipped):** macOS Computer plane (CoreGraphics, AXUIElement, CGEvent, TCC guards).
 - **Slice 4 (shipped):** Windows Computer plane (display capture, UI Automation, `SendInput`, UIPI/Secure Desktop guards).
 - **Slice 5 (shipped):** Browser plane (pure-Rust direct CDP), host model router, evidence-gated agent loop, MCP stdio server.
-- **Slice 6 (next):** Vanta Prime gateway integration, live view, approval cards, benchmark harness, signed releases.
+- **Slice 6 (shipped):** Vanta Prime `vanta.desk/v1` loopback gateway daemon, Live View & Approval Cards console, native OS adapter wiring for `serve`/`mcp serve`, OSWorld-style benchmark harness, and signed 6-target release pipeline.
 
 ## License
 

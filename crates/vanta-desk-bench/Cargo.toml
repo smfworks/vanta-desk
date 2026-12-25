@@ -1,0 +1,23 @@
+[package]
+name = "vanta-desk-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Deterministic cross-platform OSWorld-style benchmark harness for Vanta Desk"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+vanta-desk-agent.workspace = true
+vanta-desk-browser.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-journal.workspace = true
+vanta-desk-mock.workspace = true
+vanta-desk-protocol.workspace = true
+vanta-desk-router.workspace = true
+vanta-desk-secrets.workspace = true
+vanta-desk-terminal.workspace = true

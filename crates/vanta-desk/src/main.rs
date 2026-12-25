@@ -1,6 +1,8 @@
 //! Vanta Desk native CLI binary (`vanta-desk`).
 
+mod adapter;
 mod slice5;
+mod slice6;
 
 use std::collections::HashMap;
 use std::env;
@@ -96,6 +98,39 @@ enum Commands {
         #[command(subcommand)]
         action: AgentCommands,
     },
+    /// Run the vanta.desk/v1 loopback HTTP/1.1 + SSE gateway daemon with Live View & Approval Cards.
+    Serve {
+        /// Loopback bind address (default 127.0.0.1:8787).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// Explicitly allow binding to a non-loopback address (refused by default).
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback: bool,
+        /// Optional SQLite audit/journal database path (uses in-memory DB if omitted).
+        #[arg(long)]
+        audit_db: Option<PathBuf>,
+        /// Use deterministic MockComputerAdapter instead of the native OS Computer adapter.
+        #[arg(long, default_value_t = false)]
+        mock: bool,
+        /// Wire the confined PTY/ConPTY Terminal adapter rooted at the current working directory.
+        #[arg(long, default_value_t = false)]
+        allow_terminal: bool,
+        /// Optional loopback CDP HTTP endpoint (e.g. http://127.0.0.1:9222).
+        #[arg(long)]
+        browser_endpoint: Option<String>,
+    },
+    /// Run the deterministic cross-platform OSWorld-style benchmark harness.
+    Bench {
+        /// Measured runs per benchmark task (default 3).
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// Output format: text, markdown, or json.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Optional file path to save the rendered scorecard.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -123,6 +158,9 @@ enum McpCommands {
         /// Optional loopback CDP HTTP endpoint (e.g. http://127.0.0.1:9222).
         #[arg(long)]
         browser_endpoint: Option<String>,
+        /// Use deterministic MockComputerAdapter instead of the native OS Computer adapter.
+        #[arg(long, default_value_t = false)]
+        mock: bool,
     },
 }
 
@@ -237,6 +275,7 @@ fn main() -> ExitCode {
                 allow_terminal,
                 allow_browser,
                 browser_endpoint,
+                mock,
             } => slice5::run_mcp_serve(
                 audit_db.as_deref(),
                 allow_read_only,
@@ -245,6 +284,7 @@ fn main() -> ExitCode {
                 allow_terminal,
                 allow_browser,
                 browser_endpoint.as_deref(),
+                mock,
             ),
         },
         Commands::Browser { action } => match action {
@@ -270,6 +310,22 @@ fn main() -> ExitCode {
                 audit_db.as_deref(),
             ),
         },
+        Commands::Serve {
+            bind,
+            allow_non_loopback,
+            audit_db,
+            mock,
+            allow_terminal,
+            browser_endpoint,
+        } => slice6::run_serve(
+            &bind,
+            allow_non_loopback,
+            audit_db.as_deref(),
+            mock,
+            allow_terminal,
+            browser_endpoint.as_deref(),
+        ),
+        Commands::Bench { runs, format, out } => slice6::run_bench(runs, &format, out.as_deref()),
     }
 }
 
@@ -280,7 +336,13 @@ fn run_doctor() {
     println!("protocol:  {PROTOCOL_VERSION}");
     println!("os:        {}", env::consts::OS);
     println!("arch:      {}", env::consts::ARCH);
-    println!("slice:     5 (Browser CDP + Host Model Router + Evidence-Gated Agent + MCP stdio)");
+    println!(
+        "slice:     6 (All 6 slices complete — Gateway + Live View + Approval Cards + Bench + Releases)"
+    );
+    println!(
+        "gateway:   vanta.desk/v1 loopback HTTP/1.1 + SSE ready (Bearer auth, Live View, Approval Cards)"
+    );
+    println!("bench:     6-task cross-platform scorecard ready (run count + spread + limiter)");
     println!("terminal:  PTY/ConPTY ready (portable-pty)");
     println!("browser:   pure-Rust CDP ready (loopback-only default, DOM/PNG redaction)");
     println!("mcp:       stdio JSON-RPC 2.0 ready (protocol 2024-11-05, 7 tools, fail-closed)");
@@ -781,6 +843,7 @@ fn run_conformance() -> ExitCode {
     report.cases.extend(run_macos_conformance_checks());
     report.cases.extend(run_windows_conformance_checks());
     report.cases.extend(slice5::run_slice5_conformance_cases());
+    report.cases.extend(slice6::run_slice6_conformance_cases());
     println!(
         "Vanta Desk Conformance Suite (backend: {}, protocol: {PROTOCOL_VERSION})",
         report.backend
