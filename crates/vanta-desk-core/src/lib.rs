@@ -45,6 +45,16 @@ impl DeskError {
             message: message.into(),
         }
     }
+
+    /// Returns the normative protocol error code for this error.
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Protocol { code, .. } => *code,
+            Self::Journal(_) => ErrorCode::DeskBackendUnavailable,
+            Self::SimulatedCrashInFlight => ErrorCode::DeskActionUncertain,
+        }
+    }
 }
 
 /// Output returned by an adapter after executing a computer or browser action.

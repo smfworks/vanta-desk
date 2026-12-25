@@ -14,6 +14,9 @@ use uuid::Uuid;
 use vanta_desk_core::conformance::{ConformanceCaseResult, run_conformance_suite};
 use vanta_desk_core::{ApprovalAuthority, DeskRuntime, FreshnessPolicy};
 use vanta_desk_journal::ActionJournal;
+use vanta_desk_linux::conformance_linux::run_linux_conformance_checks;
+use vanta_desk_linux::probe::LinuxSessionProbe;
+use vanta_desk_linux::{LinuxAdapterConfig, LinuxBackendPreference, LinuxComputerAdapter};
 use vanta_desk_mock::MockComputerAdapter;
 use vanta_desk_protocol::{
     ActionRequest, ActionState, ActionType, CapabilityScope, ErrorCode, PROTOCOL_VERSION, Plane,
@@ -39,9 +42,24 @@ struct Cli {
 enum Commands {
     /// Print version, protocol version, and target platform.
     Version,
-    /// Inspect host OS, architecture, display server, keychain, and readiness.
+    /// Inspect host OS, architecture, display server, portal/AT-SPI2, keychain, and readiness.
     Doctor,
-    /// Run the shared conformance suite (Slice 0 + Slice 1 checks).
+    /// Capture a live Computer-plane observation snapshot JSON (and optional redacted PNG).
+    Observe {
+        /// Optional explicit X11 display (e.g. ":99"); forces X11 backend when set.
+        #[arg(long)]
+        display: Option<String>,
+        /// Write the redacted PNG screenshot to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Embed the redacted PNG as base64 inside the observation JSON.
+        #[arg(long, default_value_t = false)]
+        embed_base64: bool,
+        /// Skip AT-SPI2 accessibility tree walking.
+        #[arg(long, default_value_t = false)]
+        no_atspi: bool,
+    },
+    /// Run the shared conformance suite (Slice 0 + Slice 1 + Slice 2 checks).
     Conformance,
     /// Inspect and verify the hash-chained SQLite audit log.
     Audit {
@@ -100,6 +118,12 @@ fn main() -> ExitCode {
             run_doctor();
             ExitCode::SUCCESS
         }
+        Commands::Observe {
+            display,
+            out,
+            embed_base64,
+            no_atspi,
+        } => run_observe(display, out.as_deref(), embed_base64, no_atspi),
         Commands::Conformance => run_conformance(),
         Commands::Audit { action } => match action {
             AuditCommands::Verify { db } => run_audit_verify(&db),
@@ -123,33 +147,62 @@ fn run_doctor() {
     println!("protocol:  {PROTOCOL_VERSION}");
     println!("os:        {}", env::consts::OS);
     println!("arch:      {}", env::consts::ARCH);
-    println!(
-        "slice:     1 (PTY/ConPTY terminal plane, hashed sessions, OS keychain, audit lockdown)"
-    );
+    println!("slice:     2 (Linux Computer plane: Wayland portals, X11, AT-SPI2 + Terminal plane)");
     println!("terminal:  PTY/ConPTY ready (portable-pty)");
     println!("keychain:  {}", OsKeychainStore::backend_name());
 
     match env::consts::OS {
         "linux" => {
-            let wayland = env::var("WAYLAND_DISPLAY").ok();
-            let x11 = env::var("DISPLAY").ok();
-            let dbus = env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-            let session_type = env::var("XDG_SESSION_TYPE").ok();
+            let probe = LinuxSessionProbe::detect();
+            println!("compositor: {}", probe.compositor.as_str());
             println!(
-                "display:   session_type={}, WAYLAND_DISPLAY={}, DISPLAY={}",
-                session_type.as_deref().unwrap_or("unset"),
-                wayland.as_deref().unwrap_or("unset"),
-                x11.as_deref().unwrap_or("unset"),
+                "display:    session_type={}, WAYLAND_DISPLAY={}, DISPLAY={}, XDG_CURRENT_DESKTOP={}",
+                probe.env.xdg_session_type.as_deref().unwrap_or("unset"),
+                probe.env.wayland_display.as_deref().unwrap_or("unset"),
+                probe.env.display.as_deref().unwrap_or("unset"),
+                probe.env.xdg_current_desktop.as_deref().unwrap_or("unset"),
             );
             println!(
-                "portal:    DBUS_SESSION_BUS_ADDRESS={}",
-                if dbus.is_some() {
-                    "set"
-                } else {
-                    "unset (headless/container)"
-                }
+                "portal:     dbus={}, desktop_portal={}, ScreenCast={}, RemoteDesktop={}, EIS={}",
+                probe.portal.dbus_session_bus,
+                probe.portal.portal_desktop_present,
+                probe
+                    .portal
+                    .screen_cast_version
+                    .map_or_else(|| "unavailable".to_string(), |v| format!("v{v}")),
+                probe
+                    .portal
+                    .remote_desktop_version
+                    .map_or_else(|| "unavailable".to_string(), |v| format!("v{v}")),
+                probe.portal.remote_desktop_eis_supported,
             );
-            println!("computer:  mock ready; Wayland Portal/PipeWire/EIS + X11 planned in Slice 2");
+            println!(
+                "at-spi2:    bus={}, IsEnabled={}, ScreenReader={}",
+                probe.atspi.a11y_bus_present,
+                probe
+                    .atspi
+                    .is_enabled
+                    .map_or_else(|| "unknown".to_string(), |v| v.to_string()),
+                probe
+                    .atspi
+                    .screen_reader_enabled
+                    .map_or_else(|| "unknown".to_string(), |v| v.to_string()),
+            );
+            println!(
+                "helpers:    grim={}, ydotool={}, wtype={}, pw-record={}, /dev/uinput={}",
+                probe.helpers.grim,
+                probe.helpers.ydotool,
+                probe.helpers.wtype,
+                probe.helpers.pw_record,
+                probe.helpers.uinput_accessible,
+            );
+            println!(
+                "computer:   recommended={:?} ({})",
+                probe.recommended_backend, probe.recommendation_reason
+            );
+            for warn in &probe.warnings {
+                println!("warning:    {warn}");
+            }
         }
         "macos" => {
             println!("computer:  mock ready; ScreenCaptureKit + Accessibility planned in Slice 3");
@@ -162,6 +215,86 @@ fn run_doctor() {
         }
     }
     println!("status:    OK");
+}
+
+fn run_observe(
+    display: Option<String>,
+    out: Option<&Path>,
+    embed_base64: bool,
+    no_atspi: bool,
+) -> ExitCode {
+    if env::consts::OS != "linux" {
+        let err_json = serde_json::json!({
+            "error": {
+                "code": ErrorCode::DeskBackendUnavailable.as_str(),
+                "message": format!("native observe on {} is planned in a later slice (Slice 3 macOS / Slice 4 Windows)", env::consts::OS),
+            }
+        });
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&err_json).unwrap_or_default()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let mut cfg = LinuxAdapterConfig::with_defaults();
+    if let Some(disp) = display {
+        cfg.preference = LinuxBackendPreference::X11Only;
+        cfg.x11_display = Some(disp);
+    }
+    cfg.embed_frame_base64 = embed_base64;
+    cfg.enable_atspi = !no_atspi;
+
+    let adapter = match LinuxComputerAdapter::connect(cfg) {
+        Ok(a) => a,
+        Err(err) => {
+            let err_json = serde_json::json!({
+                "error": {
+                    "code": err.code().as_str(),
+                    "message": err.to_string(),
+                }
+            });
+            eprintln!(
+                "{}",
+                serde_json::to_string_pretty(&err_json).unwrap_or_default()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match adapter.observe_with_png("cli_observe") {
+        Ok((obs, png_bytes)) => {
+            if let Some(path) = out {
+                if let Err(e) = fs::write(path, &png_bytes) {
+                    eprintln!("failed to write PNG to {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            match serde_json::to_string_pretty(&obs) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to serialize observation: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            let err_json = serde_json::json!({
+                "error": {
+                    "code": err.code().as_str(),
+                    "message": err.to_string(),
+                }
+            });
+            eprintln!(
+                "{}",
+                serde_json::to_string_pretty(&err_json).unwrap_or_default()
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_audit_verify(db: &Path) -> ExitCode {
@@ -304,6 +437,7 @@ fn run_terminal_exec(
 fn run_conformance() -> ExitCode {
     let mut report = run_conformance_suite(MockComputerAdapter::new);
     report.cases.extend(run_slice1_conformance_cases());
+    report.cases.extend(run_linux_conformance_checks());
     println!(
         "Vanta Desk Conformance Suite (backend: {}, protocol: {PROTOCOL_VERSION})",
         report.backend

@@ -1,0 +1,24 @@
+[package]
+name = "vanta-desk-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Linux Computer plane adapter for Vanta Desk (Wayland portals, X11, and AT-SPI2)"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-protocol.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
+zbus.workspace = true
