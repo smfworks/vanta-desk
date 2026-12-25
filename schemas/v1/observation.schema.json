@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/smfworks/vanta-desk/schemas/v1/observation.schema.json",
+  "title": "Observation",
+  "type": "object",
+  "required": [
+    "observation_id",
+    "session_id",
+    "plane",
+    "captured_at",
+    "coordinate_space",
+    "displays",
+    "focused_window_id",
+    "screen_hash",
+    "windows",
+    "sensitive_state"
+  ],
+  "properties": {
+    "observation_id": {
+      "type": "string",
+      "pattern": "^obs_"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^ses_"
+    },
+    "plane": {
+      "enum": [
+        "computer",
+        "browser"
+      ]
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "coordinate_space": {
+      "enum": [
+        "physical_px",
+        "logical_px"
+      ]
+    },
+    "scale_factor": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "displays": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "display_id",
+          "x",
+          "y",
+          "width",
+          "height"
+        ],
+        "properties": {
+          "display_id": {
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "primary": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "focused_window_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "screen_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 of the redacted frame"
+    },
+    "frame": {
+      "type": "object",
+      "properties": {
+        "media_type": {
+          "enum": [
+            "image/png",
+            "image/jpeg"
+          ]
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "data_base64": {
+          "type": "string"
+        },
+        "artifact_ref": {
+          "type": "string"
+        },
+        "redactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rect"
+          }
+        }
+      }
+    },
+    "windows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "window_id",
+          "app_id",
+          "bounds",
+          "window_hash"
+        ],
+        "properties": {
+          "window_id": {
+            "type": "string"
+          },
+          "app_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "bounds": {
+            "$ref": "#/$defs/rect"
+          },
+          "window_hash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "minimized": {
+            "type": "boolean"
+          },
+          "protected": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "accessibility_tree": {
+      "$ref": "#/$defs/ax_node"
+    },
+    "browser": {
+      "type": "object",
+      "properties": {
+        "browser_session_id": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "page_state_hash": {
+          "type": "string"
+        }
+      }
+    },
+    "sensitive_state": {
+      "enum": [
+        "clear",
+        "password_field_focused",
+        "protected_app_focused",
+        "private_window_focused",
+        "secure_desktop",
+        "unknown"
+      ]
+    },
+    "backend": {
+      "enum": [
+        "wayland-portal",
+        "x11",
+        "screencapturekit",
+        "wgc",
+        "cdp",
+        "mock"
+      ]
+    }
+  },
+  "$defs": {
+    "rect": {
+      "type": "object",
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "properties": {
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        }
+      }
+    },
+    "ax_node": {
+      "type": "object",
+      "required": [
+        "element_ref",
+        "role"
+      ],
+      "properties": {
+        "element_ref": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "states": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bounds": {
+          "$ref": "#/$defs/rect"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "is_password": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ax_node"
+          }
+        }
+      }
+    }
+  }
+}

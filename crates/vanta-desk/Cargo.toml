@@ -1,0 +1,17 @@
+[package]
+name = "vanta-desk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vanta-desk"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+vanta-desk-core.workspace = true
+vanta-desk-mock.workspace = true
+vanta-desk-protocol.workspace = true

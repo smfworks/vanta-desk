@@ -1,0 +1,985 @@
+//! Core runtime traits, observation freshness guard, exact-argument approval validator,
+//! session policy enforcement, and the cross-platform conformance suite.
+
+pub mod conformance;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use chrono::{DateTime, Duration, Utc};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use thiserror::Error;
+use uuid::Uuid;
+use vanta_desk_journal::{ActionIntent, ActionJournal, JournalError, JournalStatus, NewAuditEvent};
+use vanta_desk_protocol::{
+    ActionError, ActionRequest, ActionResult, ActionState, ActionTarget, ActionType,
+    AuditEventType, AuditOutcome, AuditPlane, BackendKind, CapabilityScope, ErrorCode, Observation,
+    PolicyDecision, ReconciliationEffect, ScopeState, SensitiveState, TerminalOutput,
+    canonical_args_sha256,
+};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Core runtime error type.
+#[derive(Debug, Error)]
+pub enum DeskError {
+    #[error("{code}: {message}")]
+    Protocol { code: ErrorCode, message: String },
+    #[error("journal error: {0}")]
+    Journal(#[from] JournalError),
+    #[error("adapter simulated crash in flight")]
+    SimulatedCrashInFlight,
+}
+
+impl DeskError {
+    /// Creates a protocol error with a normative `ErrorCode`.
+    #[must_use]
+    pub fn protocol(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Protocol {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Output returned by an adapter after executing a computer or browser action.
+#[derive(Debug, Clone)]
+pub struct ActionExecution {
+    pub hit_element: Option<serde_json::Value>,
+    pub post_observation: Option<Observation>,
+}
+
+/// Platform adapter for the Computer plane (screen capture, windows, accessibility, input).
+pub trait ComputerAdapter: Send + Sync {
+    /// Identifies the underlying capture/input backend.
+    fn backend_kind(&self) -> BackendKind;
+
+    /// Captures a fresh observation snapshot for `session_id`.
+    fn observe(&self, session_id: &str) -> Result<Observation, DeskError>;
+
+    /// Executes a computer-plane action after all policy and freshness checks have passed.
+    fn execute_computer_action(&self, req: &ActionRequest) -> Result<ActionExecution, DeskError>;
+
+    /// Releases all held keys and pointer buttons (emergency stop / revocation cleanup).
+    fn release_all(&self) -> Result<(), DeskError>;
+}
+
+/// Platform adapter for the Terminal plane (PTY / ConPTY).
+pub trait TerminalAdapter: Send + Sync {
+    /// Executes a terminal command or sends input to a terminal session.
+    fn exec(&self, req: &ActionRequest) -> Result<TerminalOutput, DeskError>;
+}
+
+/// Platform adapter for the Browser plane (direct CDP).
+pub trait BrowserAdapter: Send + Sync {
+    /// Captures a browser-plane observation (DOM + AX + screenshot).
+    fn observe_browser(&self, session_id: &str) -> Result<Observation, DeskError>;
+
+    /// Executes a browser-plane action.
+    fn execute_browser_action(&self, req: &ActionRequest) -> Result<ActionExecution, DeskError>;
+}
+
+/// Freshness policy for observation-bound GUI actions.
+#[derive(Debug, Clone, Copy)]
+pub struct FreshnessPolicy {
+    /// Maximum allowed age of the cited observation in milliseconds (default 30_000 ms).
+    pub max_age_ms: i64,
+    /// Require the full `screen_hash` to match if no narrower target is specified.
+    pub require_screen_hash_match: bool,
+}
+
+impl Default for FreshnessPolicy {
+    fn default() -> Self {
+        Self {
+            max_age_ms: 30_000,
+            require_screen_hash_match: true,
+        }
+    }
+}
+
+/// Verifies that a cited observation is still fresh, safe, and matches the current desktop state.
+///
+/// Rejects:
+/// - Expired observations (TTL exceeded or past `expires_at`)
+/// - Sensitive surfaces (password field, protected app, private window, secure desktop)
+/// - Changed focused window, display layout, or scale factor
+/// - Changed or missing target accessibility element
+/// - Changed target window hash or screen hash
+/// - Coordinate space mismatch on point targets
+pub fn verify_observation_freshness(
+    cited: &Observation,
+    current: &Observation,
+    target: Option<&ActionTarget>,
+    now: DateTime<Utc>,
+    policy: &FreshnessPolicy,
+) -> Result<(), ErrorCode> {
+    if let Some(expires_at) = cited.expires_at {
+        if now > expires_at {
+            return Err(ErrorCode::DeskObservationExpired);
+        }
+    }
+    let age_ms = (now - cited.captured_at).num_milliseconds();
+    if age_ms > policy.max_age_ms {
+        return Err(ErrorCode::DeskObservationExpired);
+    }
+
+    if current.sensitive_state != SensitiveState::Clear {
+        return Err(ErrorCode::DeskSensitiveSurface);
+    }
+
+    if cited.focused_window_id != current.focused_window_id {
+        return Err(ErrorCode::DeskObservationStale);
+    }
+
+    if cited.displays != current.displays || cited.scale_factor != current.scale_factor {
+        return Err(ErrorCode::DeskObservationStale);
+    }
+
+    // Check focused window geometry and window_hash stability
+    if let Some(focused_id) = &cited.focused_window_id {
+        let cited_win = cited.windows.iter().find(|w| &w.window_id == focused_id);
+        let current_win = current.windows.iter().find(|w| &w.window_id == focused_id);
+        match (cited_win, current_win) {
+            (Some(cw), Some(nw)) => {
+                if nw.protected.unwrap_or(false) {
+                    return Err(ErrorCode::DeskSensitiveSurface);
+                }
+                if cw.bounds != nw.bounds || cw.window_hash != nw.window_hash {
+                    return Err(ErrorCode::DeskObservationStale);
+                }
+            }
+            _ => return Err(ErrorCode::DeskObservationStale),
+        }
+    }
+
+    match target {
+        Some(ActionTarget::Element { element_ref }) => {
+            let cited_node = cited
+                .accessibility_tree
+                .as_ref()
+                .and_then(|root| root.find_by_ref(element_ref));
+            let current_node = current
+                .accessibility_tree
+                .as_ref()
+                .and_then(|root| root.find_by_ref(element_ref));
+
+            let Some(cn) = cited_node else {
+                return Err(ErrorCode::DeskTargetNotFound);
+            };
+            let Some(nn) = current_node else {
+                return Err(ErrorCode::DeskTargetNotFound);
+            };
+            if nn.is_password.unwrap_or(false) {
+                return Err(ErrorCode::DeskSensitiveSurface);
+            }
+            if cn.identity_hash() != nn.identity_hash() {
+                return Err(ErrorCode::DeskTargetChanged);
+            }
+        }
+        Some(ActionTarget::Point {
+            x,
+            y,
+            coordinate_space,
+            ..
+        }) => {
+            if *coordinate_space != current.coordinate_space {
+                return Err(ErrorCode::DeskCoordinateSpaceMismatch);
+            }
+            if let Some(root) = &current.accessibility_tree {
+                if let Some(hit) = root.find_at_point(*x, *y) {
+                    if hit.is_password.unwrap_or(false) {
+                        return Err(ErrorCode::DeskSensitiveSurface);
+                    }
+                }
+            }
+            if policy.require_screen_hash_match && cited.screen_hash != current.screen_hash {
+                return Err(ErrorCode::DeskObservationStale);
+            }
+        }
+        Some(ActionTarget::BrowserRef { .. }) | None => {
+            if policy.require_screen_hash_match && cited.screen_hash != current.screen_hash {
+                return Err(ErrorCode::DeskObservationStale);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Exact-argument HMAC-SHA-256 approval token minting and single-use validation.
+pub struct ApprovalAuthority {
+    secret: [u8; 32],
+    used_nonces: Mutex<HashSet<String>>,
+}
+
+/// Binding context for an approval token.
+#[derive(Debug, Clone)]
+pub struct ApprovalBinding<'a> {
+    pub action_type: ActionType,
+    pub args_sha256: &'a str,
+    pub observation_id: Option<&'a str>,
+    pub session_id: &'a str,
+}
+
+impl ApprovalAuthority {
+    /// Creates an `ApprovalAuthority` keyed with a 32-byte daemon secret.
+    #[must_use]
+    pub fn new(secret: [u8; 32]) -> Self {
+        Self {
+            secret,
+            used_nonces: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Mints a single-use approval token bound to the exact action, canonical args, observation, and session.
+    #[must_use]
+    pub fn mint(&self, binding: &ApprovalBinding<'_>, ttl: Duration) -> String {
+        let expires_at = (Utc::now() + ttl).timestamp();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let mac_hex = self.compute_mac(binding, expires_at, &nonce);
+        format!("apr1.{expires_at}.{nonce}.{mac_hex}")
+    }
+
+    /// Verifies and consumes a single-use approval token.
+    ///
+    /// Rejects malformed tokens, expired tokens, reused tokens, or any change in action,
+    /// arguments, observation, or session.
+    pub fn verify_and_consume(
+        &self,
+        token: &str,
+        binding: &ApprovalBinding<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ErrorCode> {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() != 4 || parts[0] != "apr1" {
+            return Err(ErrorCode::DeskApprovalInvalid);
+        }
+        let expires_at: i64 = parts[1]
+            .parse()
+            .map_err(|_| ErrorCode::DeskApprovalInvalid)?;
+        let nonce = parts[2];
+        let provided_mac = hex::decode(parts[3]).map_err(|_| ErrorCode::DeskApprovalInvalid)?;
+
+        if now.timestamp() > expires_at {
+            return Err(ErrorCode::DeskApprovalExpired);
+        }
+
+        let mut mac =
+            HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts any key length");
+        mac.update(Self::signing_input(binding, expires_at, nonce).as_bytes());
+        if mac.verify_slice(&provided_mac).is_err() {
+            return Err(ErrorCode::DeskApprovalInvalid);
+        }
+
+        let mut used = self
+            .used_nonces
+            .lock()
+            .expect("approval nonce lock poisoned");
+        if !used.insert(nonce.to_string()) {
+            return Err(ErrorCode::DeskApprovalInvalid);
+        }
+
+        Ok(())
+    }
+
+    fn compute_mac(&self, binding: &ApprovalBinding<'_>, expires_at: i64, nonce: &str) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts any key length");
+        mac.update(Self::signing_input(binding, expires_at, nonce).as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn signing_input(binding: &ApprovalBinding<'_>, expires_at: i64, nonce: &str) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            binding.action_type.as_str(),
+            binding.args_sha256,
+            binding.observation_id.unwrap_or(""),
+            binding.session_id,
+            expires_at,
+            nonce
+        )
+    }
+}
+
+/// Capability-scoped, revocable runtime session.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub session_id: String,
+    pub caller: String,
+    pub scopes: HashMap<CapabilityScope, ScopeState>,
+    pub revoked: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl Session {
+    /// Creates a new session with all 14 scopes `Off` by default.
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, caller: impl Into<String>, ttl: Duration) -> Self {
+        let mut scopes = HashMap::new();
+        for scope in CapabilityScope::all() {
+            scopes.insert(scope, scope.initial_state());
+        }
+        Self {
+            session_id: session_id.into(),
+            caller: caller.into(),
+            scopes,
+            revoked: false,
+            expires_at: Utc::now() + ttl,
+        }
+    }
+
+    /// Sets a capability scope state on this session.
+    pub fn set_scope(&mut self, scope: CapabilityScope, state: ScopeState) {
+        self.scopes.insert(scope, state);
+    }
+
+    /// Returns the configured state for `scope` (defaults to `Off`).
+    #[must_use]
+    pub fn scope_state(&self, scope: CapabilityScope) -> ScopeState {
+        self.scopes.get(&scope).copied().unwrap_or(ScopeState::Off)
+    }
+}
+
+/// Core runtime coordinating sessions, policy, freshness guard, approvals, journal, and adapter.
+pub struct DeskRuntime<A: ComputerAdapter> {
+    adapter: A,
+    journal: ActionJournal,
+    approvals: ApprovalAuthority,
+    freshness_policy: FreshnessPolicy,
+    sessions: HashMap<String, Session>,
+    observations: HashMap<String, Observation>,
+    stopped: bool,
+}
+
+impl<A: ComputerAdapter> DeskRuntime<A> {
+    /// Creates a new runtime wrapping `adapter`, `journal`, and `approvals`.
+    #[must_use]
+    pub fn new(
+        adapter: A,
+        journal: ActionJournal,
+        approvals: ApprovalAuthority,
+        freshness_policy: FreshnessPolicy,
+    ) -> Self {
+        Self {
+            adapter,
+            journal,
+            approvals,
+            freshness_policy,
+            sessions: HashMap::new(),
+            observations: HashMap::new(),
+            stopped: false,
+        }
+    }
+
+    /// Registers a session and records a `session.created` audit event.
+    pub fn register_session(&mut self, session: Session) -> Result<(), DeskError> {
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: session.session_id.clone(),
+            caller: session.caller.clone(),
+            bot_id: None,
+            event_type: AuditEventType::SessionCreated,
+            plane: Some(AuditPlane::Control),
+            action_type: None,
+            scope: None,
+            outcome: AuditOutcome::Allow,
+            code: None,
+            reason: Some("session registered".to_string()),
+            action_id: None,
+            observation_id: None,
+            args_sha256: None,
+            evidence_sha256: None,
+        })?;
+        self.sessions.insert(session.session_id.clone(), session);
+        Ok(())
+    }
+
+    /// Immediately revokes a session and releases any held inputs.
+    pub fn revoke_session(&mut self, session_id: &str) -> Result<(), DeskError> {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.revoked = true;
+            let caller = session.caller.clone();
+            self.adapter.release_all()?;
+            self.journal.append_audit_event(&NewAuditEvent {
+                session_id: session_id.to_string(),
+                caller,
+                bot_id: None,
+                event_type: AuditEventType::SessionRevoked,
+                plane: Some(AuditPlane::Control),
+                action_type: None,
+                scope: None,
+                outcome: AuditOutcome::Block,
+                code: Some(ErrorCode::DeskSessionRevoked.as_str().to_string()),
+                reason: Some("session revoked".to_string()),
+                action_id: None,
+                observation_id: None,
+                args_sha256: None,
+                evidence_sha256: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Triggers emergency stop, refusing all subsequent actions and releasing held inputs.
+    pub fn trigger_emergency_stop(&mut self) -> Result<(), DeskError> {
+        self.stopped = true;
+        self.adapter.release_all()?;
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: "control".to_string(),
+            caller: "operator".to_string(),
+            bot_id: None,
+            event_type: AuditEventType::StopTriggered,
+            plane: Some(AuditPlane::Control),
+            action_type: None,
+            scope: None,
+            outcome: AuditOutcome::Block,
+            code: Some(ErrorCode::DeskStopped.as_str().to_string()),
+            reason: Some("emergency stop triggered".to_string()),
+            action_id: None,
+            observation_id: None,
+            args_sha256: None,
+            evidence_sha256: None,
+        })?;
+        Ok(())
+    }
+
+    /// Exposes the underlying adapter (useful for fault injection in conformance tests).
+    #[must_use]
+    pub fn adapter(&self) -> &A {
+        &self.adapter
+    }
+
+    /// Exposes the underlying action journal.
+    #[must_use]
+    pub fn journal(&self) -> &ActionJournal {
+        &self.journal
+    }
+
+    /// Exposes the approval authority.
+    #[must_use]
+    pub fn approvals(&self) -> &ApprovalAuthority {
+        &self.approvals
+    }
+
+    /// Inserts an observation directly into the cache (used in conformance tests for TTL checks).
+    pub fn cache_observation(&mut self, obs: Observation) {
+        self.observations.insert(obs.observation_id.clone(), obs);
+    }
+
+    /// Captures and caches a fresh observation for `session_id`.
+    pub fn observe(&mut self, session_id: &str) -> Result<Observation, DeskError> {
+        let session = self.validate_session(session_id)?;
+        let caller = session.caller.clone();
+        if session.scope_state(CapabilityScope::DeskScreenObserve) == ScopeState::Off {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskScopeDenied,
+                "desk.screen.observe is Off",
+            ));
+        }
+
+        let obs = self.adapter.observe(session_id)?;
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: session_id.to_string(),
+            caller,
+            bot_id: None,
+            event_type: AuditEventType::Observe,
+            plane: Some(AuditPlane::Computer),
+            action_type: None,
+            scope: Some(CapabilityScope::DeskScreenObserve.as_str().to_string()),
+            outcome: AuditOutcome::Allow,
+            code: None,
+            reason: Some("desktop observation captured".to_string()),
+            action_id: None,
+            observation_id: Some(obs.observation_id.clone()),
+            args_sha256: None,
+            evidence_sha256: Some(obs.screen_hash.clone()),
+        })?;
+        self.observations
+            .insert(obs.observation_id.clone(), obs.clone());
+        Ok(obs)
+    }
+
+    /// Evaluates policy, freshness, and approvals, journals intent before dispatch, and executes `req`.
+    pub fn act(
+        &mut self,
+        session_id: &str,
+        req: &ActionRequest,
+    ) -> Result<ActionResult, DeskError> {
+        let args_sha = canonical_args_sha256(&req.args);
+        let required_scope = req.action_type.required_scope();
+        let scope_name = required_scope.as_str().to_string();
+
+        if self.stopped {
+            return Ok(self.denied_result(
+                req,
+                &scope_name,
+                &args_sha,
+                ActionState::Stopped,
+                ErrorCode::DeskStopped,
+                "daemon is in emergency stop",
+                None,
+            ));
+        }
+
+        let session = match self.validate_session(session_id) {
+            Ok(s) => s.clone(),
+            Err(DeskError::Protocol { code, message }) => {
+                let audit = self.journal.append_audit_event(&NewAuditEvent {
+                    session_id: session_id.to_string(),
+                    caller: "unknown".to_string(),
+                    bot_id: None,
+                    event_type: AuditEventType::ActionDecided,
+                    plane: Some(req.plane.into()),
+                    action_type: Some(req.action_type.as_str().to_string()),
+                    scope: Some(scope_name.clone()),
+                    outcome: AuditOutcome::Block,
+                    code: Some(code.as_str().to_string()),
+                    reason: Some(message.clone()),
+                    action_id: Some(req.action_id.clone()),
+                    observation_id: req.observation_id.clone(),
+                    args_sha256: Some(args_sha.clone()),
+                    evidence_sha256: None,
+                })?;
+                return Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    ActionState::Denied,
+                    code,
+                    &message,
+                    Some(audit.entry_hash),
+                ));
+            }
+            Err(other) => return Err(other),
+        };
+
+        let scope_state = session.scope_state(required_scope);
+        if scope_state == ScopeState::Off {
+            let audit = self.journal.append_audit_event(&NewAuditEvent {
+                session_id: session_id.to_string(),
+                caller: session.caller.clone(),
+                bot_id: None,
+                event_type: AuditEventType::ActionDecided,
+                plane: Some(req.plane.into()),
+                action_type: Some(req.action_type.as_str().to_string()),
+                scope: Some(scope_name.clone()),
+                outcome: AuditOutcome::Block,
+                code: Some(ErrorCode::DeskScopeDenied.as_str().to_string()),
+                reason: Some(format!("scope {scope_name} is Off")),
+                action_id: Some(req.action_id.clone()),
+                observation_id: req.observation_id.clone(),
+                args_sha256: Some(args_sha.clone()),
+                evidence_sha256: None,
+            })?;
+            return Ok(self.denied_result(
+                req,
+                &scope_name,
+                &args_sha,
+                ActionState::Denied,
+                ErrorCode::DeskScopeDenied,
+                &format!("scope {scope_name} is Off"),
+                Some(audit.entry_hash),
+            ));
+        }
+
+        // Observation citation and freshness check for GUI/browser actions
+        if req.action_type.requires_observation() {
+            let Some(obs_id) = req.observation_id.as_deref() else {
+                let audit = self.journal.append_audit_event(&NewAuditEvent {
+                    session_id: session_id.to_string(),
+                    caller: session.caller.clone(),
+                    bot_id: None,
+                    event_type: AuditEventType::ActionDecided,
+                    plane: Some(req.plane.into()),
+                    action_type: Some(req.action_type.as_str().to_string()),
+                    scope: Some(scope_name.clone()),
+                    outcome: AuditOutcome::Block,
+                    code: Some(ErrorCode::DeskObservationRequired.as_str().to_string()),
+                    reason: Some("GUI action requires observation_id".to_string()),
+                    action_id: Some(req.action_id.clone()),
+                    observation_id: None,
+                    args_sha256: Some(args_sha.clone()),
+                    evidence_sha256: None,
+                })?;
+                return Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    ActionState::RejectedStale,
+                    ErrorCode::DeskObservationRequired,
+                    "GUI action requires observation_id",
+                    Some(audit.entry_hash),
+                ));
+            };
+
+            let Some(cited) = self.observations.get(obs_id).cloned() else {
+                return Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    ActionState::RejectedStale,
+                    ErrorCode::DeskObservationStale,
+                    "cited observation_id not found",
+                    None,
+                ));
+            };
+
+            let current = self.adapter.observe(session_id)?;
+            if let Err(code) = verify_observation_freshness(
+                &cited,
+                &current,
+                req.target.as_ref(),
+                Utc::now(),
+                &self.freshness_policy,
+            ) {
+                let state = if code == ErrorCode::DeskSensitiveSurface {
+                    ActionState::Denied
+                } else {
+                    ActionState::RejectedStale
+                };
+                let event_type = if code == ErrorCode::DeskSensitiveSurface {
+                    AuditEventType::GuardPaused
+                } else {
+                    AuditEventType::ActionDecided
+                };
+                let audit = self.journal.append_audit_event(&NewAuditEvent {
+                    session_id: session_id.to_string(),
+                    caller: session.caller.clone(),
+                    bot_id: None,
+                    event_type,
+                    plane: Some(req.plane.into()),
+                    action_type: Some(req.action_type.as_str().to_string()),
+                    scope: Some(scope_name.clone()),
+                    outcome: AuditOutcome::Block,
+                    code: Some(code.as_str().to_string()),
+                    reason: Some(format!("freshness/guard check failed: {code}")),
+                    action_id: Some(req.action_id.clone()),
+                    observation_id: Some(obs_id.to_string()),
+                    args_sha256: Some(args_sha.clone()),
+                    evidence_sha256: Some(current.screen_hash),
+                })?;
+                return Ok(self.denied_result(
+                    req,
+                    &scope_name,
+                    &args_sha,
+                    state,
+                    code,
+                    &format!("pre-dispatch guard failed: {code}"),
+                    Some(audit.entry_hash),
+                ));
+            }
+        }
+
+        // Exact-argument approval check when scope is Ask
+        if scope_state == ScopeState::Ask {
+            let binding = ApprovalBinding {
+                action_type: req.action_type,
+                args_sha256: &args_sha,
+                observation_id: req.observation_id.as_deref(),
+                session_id,
+            };
+            match req.approval_token.as_deref() {
+                None => {
+                    let approval_id = format!("apr_{}", Uuid::new_v4().simple());
+                    let audit = self.journal.append_audit_event(&NewAuditEvent {
+                        session_id: session_id.to_string(),
+                        caller: session.caller.clone(),
+                        bot_id: None,
+                        event_type: AuditEventType::ApprovalRequested,
+                        plane: Some(req.plane.into()),
+                        action_type: Some(req.action_type.as_str().to_string()),
+                        scope: Some(scope_name.clone()),
+                        outcome: AuditOutcome::RequireApproval,
+                        code: Some(ErrorCode::DeskApprovalRequired.as_str().to_string()),
+                        reason: req.reason.clone(),
+                        action_id: Some(req.action_id.clone()),
+                        observation_id: req.observation_id.clone(),
+                        args_sha256: Some(args_sha.clone()),
+                        evidence_sha256: None,
+                    })?;
+                    return Ok(ActionResult {
+                        action_id: req.action_id.clone(),
+                        state: ActionState::AwaitingApproval,
+                        decision: PolicyDecision::RequireApproval,
+                        scope: Some(scope_name),
+                        approval_id: Some(approval_id),
+                        args_sha256: Some(args_sha),
+                        hit_element: None,
+                        pre_observation_id: req.observation_id.clone(),
+                        post_observation: None,
+                        terminal: None,
+                        reconciliation: None,
+                        error: Some(ActionError {
+                            code: ErrorCode::DeskApprovalRequired,
+                            message: "exact-argument operator approval required".to_string(),
+                        }),
+                        audit_entry_hash: Some(audit.entry_hash),
+                    });
+                }
+                Some(token) => {
+                    if let Err(code) =
+                        self.approvals
+                            .verify_and_consume(token, &binding, Utc::now())
+                    {
+                        let audit = self.journal.append_audit_event(&NewAuditEvent {
+                            session_id: session_id.to_string(),
+                            caller: session.caller.clone(),
+                            bot_id: None,
+                            event_type: AuditEventType::ApprovalDenied,
+                            plane: Some(req.plane.into()),
+                            action_type: Some(req.action_type.as_str().to_string()),
+                            scope: Some(scope_name.clone()),
+                            outcome: AuditOutcome::Block,
+                            code: Some(code.as_str().to_string()),
+                            reason: Some("approval token validation failed".to_string()),
+                            action_id: Some(req.action_id.clone()),
+                            observation_id: req.observation_id.clone(),
+                            args_sha256: Some(args_sha.clone()),
+                            evidence_sha256: None,
+                        })?;
+                        return Ok(self.denied_result(
+                            req,
+                            &scope_name,
+                            &args_sha,
+                            ActionState::Denied,
+                            code,
+                            "approval token invalid, expired, or args mismatch",
+                            Some(audit.entry_hash),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Write-ahead journal intent BEFORE dispatch
+        self.journal.record_intent(&ActionIntent {
+            action_id: req.action_id.clone(),
+            session_id: session_id.to_string(),
+            plane: req.plane,
+            action_type: req.action_type.as_str().to_string(),
+            observation_id: req.observation_id.clone(),
+            args_sha256: args_sha.clone(),
+            reason: req.reason.clone(),
+        })?;
+
+        // Dispatch to platform adapter
+        match self.adapter.execute_computer_action(req) {
+            Ok(exec) => {
+                let evidence_hash = exec
+                    .post_observation
+                    .as_ref()
+                    .map(|o| o.screen_hash.clone());
+                if let Some(post) = &exec.post_observation {
+                    self.observations
+                        .insert(post.observation_id.clone(), post.clone());
+                }
+                let audit = self.journal.append_audit_event(&NewAuditEvent {
+                    session_id: session_id.to_string(),
+                    caller: session.caller.clone(),
+                    bot_id: None,
+                    event_type: AuditEventType::ActionFinished,
+                    plane: Some(req.plane.into()),
+                    action_type: Some(req.action_type.as_str().to_string()),
+                    scope: Some(scope_name.clone()),
+                    outcome: AuditOutcome::Allow,
+                    code: None,
+                    reason: req.reason.clone(),
+                    action_id: Some(req.action_id.clone()),
+                    observation_id: req.observation_id.clone(),
+                    args_sha256: Some(args_sha.clone()),
+                    evidence_sha256: evidence_hash,
+                })?;
+
+                let result = ActionResult {
+                    action_id: req.action_id.clone(),
+                    state: ActionState::Succeeded,
+                    decision: PolicyDecision::Allow,
+                    scope: Some(scope_name),
+                    approval_id: None,
+                    args_sha256: Some(args_sha),
+                    hit_element: exec.hit_element,
+                    pre_observation_id: req.observation_id.clone(),
+                    post_observation: exec.post_observation,
+                    terminal: None,
+                    reconciliation: None,
+                    error: None,
+                    audit_entry_hash: Some(audit.entry_hash),
+                };
+
+                let serialized =
+                    serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
+                self.journal.record_result(
+                    &req.action_id,
+                    JournalStatus::Succeeded,
+                    Some(&serialized),
+                )?;
+
+                Ok(result)
+            }
+            Err(DeskError::SimulatedCrashInFlight) => {
+                // Leave journal row in `in_flight` so startup recovery transitions it to `uncertain`.
+                Err(DeskError::SimulatedCrashInFlight)
+            }
+            Err(err) => {
+                self.journal
+                    .record_result(&req.action_id, JournalStatus::Failed, None)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs startup recovery, marking any `in_flight` journal entries as `uncertain`.
+    pub fn recover_in_flight(&mut self) -> Result<Vec<String>, DeskError> {
+        Ok(self.journal.mark_uncertain_on_recovery()?)
+    }
+
+    /// Reconciles an `uncertain` action using fresh observation evidence.
+    pub fn reconcile_action(
+        &mut self,
+        session_id: &str,
+        action_id: &str,
+        effect: ReconciliationEffect,
+        evidence_obs_ids: &[String],
+    ) -> Result<(), DeskError> {
+        let caller = self
+            .sessions
+            .get(session_id)
+            .map_or_else(|| "recovery".to_string(), |s| s.caller.clone());
+        self.journal
+            .reconcile_uncertain(action_id, effect, evidence_obs_ids)?;
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: session_id.to_string(),
+            caller,
+            bot_id: None,
+            event_type: AuditEventType::ActionReconciled,
+            plane: Some(AuditPlane::Control),
+            action_type: None,
+            scope: None,
+            outcome: AuditOutcome::Modify,
+            code: None,
+            reason: Some(format!("reconciled uncertain action as {effect:?}")),
+            action_id: Some(action_id.to_string()),
+            observation_id: evidence_obs_ids.first().cloned(),
+            args_sha256: None,
+            evidence_sha256: None,
+        })?;
+        Ok(())
+    }
+
+    fn validate_session(&self, session_id: &str) -> Result<&Session, DeskError> {
+        let Some(session) = self.sessions.get(session_id) else {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskUnauthenticated,
+                "unknown session_id",
+            ));
+        };
+        if session.revoked {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSessionRevoked,
+                "session has been revoked",
+            ));
+        }
+        if Utc::now() > session.expires_at {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSessionExpired,
+                "session has expired",
+            ));
+        }
+        Ok(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denied_result(
+        &self,
+        req: &ActionRequest,
+        scope_name: &str,
+        args_sha: &str,
+        state: ActionState,
+        code: ErrorCode,
+        message: &str,
+        audit_entry_hash: Option<String>,
+    ) -> ActionResult {
+        ActionResult {
+            action_id: req.action_id.clone(),
+            state,
+            decision: PolicyDecision::Deny,
+            scope: Some(scope_name.to_string()),
+            approval_id: None,
+            args_sha256: Some(args_sha.to_string()),
+            hit_element: None,
+            pre_observation_id: req.observation_id.clone(),
+            post_observation: None,
+            terminal: None,
+            reconciliation: None,
+            error: Some(ActionError {
+                code,
+                message: message.to_string(),
+            }),
+            audit_entry_hash,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_authority_enforces_exact_args_and_single_use() {
+        let auth = ApprovalAuthority::new([7u8; 32]);
+        let args_a = canonical_args_sha256(&serde_json::json!({"x": 10, "y": 20}));
+        let args_b = canonical_args_sha256(&serde_json::json!({"x": 10, "y": 21}));
+
+        let binding_a = ApprovalBinding {
+            action_type: ActionType::PointerClick,
+            args_sha256: &args_a,
+            observation_id: Some("obs_1"),
+            session_id: "ses_1",
+        };
+        let binding_b = ApprovalBinding {
+            action_type: ActionType::PointerClick,
+            args_sha256: &args_b,
+            observation_id: Some("obs_1"),
+            session_id: "ses_1",
+        };
+
+        let token = auth.mint(&binding_a, Duration::seconds(60));
+
+        // Mutated args must fail
+        assert_eq!(
+            auth.verify_and_consume(&token, &binding_b, Utc::now()),
+            Err(ErrorCode::DeskApprovalInvalid)
+        );
+
+        // Exact args succeed once
+        assert_eq!(
+            auth.verify_and_consume(&token, &binding_a, Utc::now()),
+            Ok(())
+        );
+
+        // Replay must fail
+        assert_eq!(
+            auth.verify_and_consume(&token, &binding_a, Utc::now()),
+            Err(ErrorCode::DeskApprovalInvalid)
+        );
+    }
+
+    #[test]
+    fn approval_authority_rejects_expired_token() {
+        let auth = ApprovalAuthority::new([9u8; 32]);
+        let args = canonical_args_sha256(&serde_json::json!({"cmd": "ls"}));
+        let binding = ApprovalBinding {
+            action_type: ActionType::TerminalExec,
+            args_sha256: &args,
+            observation_id: None,
+            session_id: "ses_1",
+        };
+        let token = auth.mint(&binding, Duration::seconds(10));
+        let future = Utc::now() + Duration::seconds(30);
+        assert_eq!(
+            auth.verify_and_consume(&token, &binding, future),
+            Err(ErrorCode::DeskApprovalExpired)
+        );
+    }
+}

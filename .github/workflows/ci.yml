@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Format, Clippy, Tests & Privacy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests (including JSON Schema validation)
+        run: cargo test --workspace
+      - name: Run CLI smoke & conformance suite
+        run: |
+          cargo run --bin vanta-desk -- version
+          cargo run --bin vanta-desk -- doctor
+          cargo run --bin vanta-desk -- conformance
+      - name: Validate JSON Schemas are valid JSON
+        run: |
+          python3 -c '
+          import glob, json
+          for p in sorted(glob.glob("schemas/v1/*.schema.json")):
+              with open(p) as f:
+                  data = json.load(f)
+              assert data.get("$schema") == "https://json-schema.org/draft/2020-12/schema", p
+              assert data.get("$id", "").startswith("https://github.com/smfworks/vanta-desk/schemas/v1/"), p
+              print("OK:", p)
+          '
+      - name: Check license gate (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  build-matrix:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            cross: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            cross: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin vanta-desk
+      - name: Run workspace tests
+        run: cargo test --workspace --target ${{ matrix.target }}

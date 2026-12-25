@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/smfworks/vanta-desk/schemas/v1/action-request.schema.json",
+  "title": "ActionRequest",
+  "type": "object",
+  "required": [
+    "action_id",
+    "plane",
+    "action_type",
+    "args"
+  ],
+  "properties": {
+    "action_id": {
+      "type": "string",
+      "pattern": "^act_",
+      "description": "Caller-generated idempotency key"
+    },
+    "plane": {
+      "enum": [
+        "computer",
+        "browser",
+        "terminal"
+      ]
+    },
+    "action_type": {
+      "enum": [
+        "pointer.move",
+        "pointer.click",
+        "pointer.double_click",
+        "pointer.right_click",
+        "pointer.drag",
+        "pointer.scroll",
+        "key.press",
+        "key.hotkey",
+        "text.type",
+        "element.invoke",
+        "element.set_value",
+        "window.focus",
+        "clipboard.read",
+        "clipboard.write",
+        "browser.navigate",
+        "browser.click",
+        "browser.type",
+        "browser.select",
+        "browser.scroll",
+        "browser.upload",
+        "terminal.exec",
+        "terminal.input"
+      ]
+    },
+    "observation_id": {
+      "type": "string",
+      "pattern": "^obs_",
+      "description": "Required for computer and browser GUI actions"
+    },
+    "target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "element_ref"
+          ],
+          "properties": {
+            "kind": {
+              "const": "element"
+            },
+            "element_ref": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "browser_ref"
+          ],
+          "properties": {
+            "kind": {
+              "const": "browser_ref"
+            },
+            "browser_ref": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "x",
+            "y",
+            "coordinate_space"
+          ],
+          "properties": {
+            "kind": {
+              "const": "point"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "coordinate_space": {
+              "enum": [
+                "physical_px",
+                "logical_px"
+              ]
+            },
+            "display_id": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "args": {
+      "type": "object",
+      "description": "Action-specific arguments; canonicalized before hashing"
+    },
+    "approval_token": {
+      "type": "string",
+      "description": "Present only when retrying after an operator approval"
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Caller's stated intent, recorded in the journal"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000
+    }
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/smfworks/vanta-desk/schemas/v1/action-result.schema.json",
+  "title": "ActionResult",
+  "type": "object",
+  "required": [
+    "action_id",
+    "state",
+    "decision"
+  ],
+  "properties": {
+    "action_id": {
+      "type": "string"
+    },
+    "state": {
+      "enum": [
+        "succeeded",
+        "failed",
+        "denied",
+        "awaiting_approval",
+        "rejected_stale",
+        "uncertain",
+        "reconciled",
+        "stopped"
+      ]
+    },
+    "decision": {
+      "enum": [
+        "allow",
+        "deny",
+        "require_approval"
+      ]
+    },
+    "scope": {
+      "type": "string"
+    },
+    "approval_id": {
+      "type": "string"
+    },
+    "args_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "hit_element": {
+      "type": "object",
+      "description": "Accessibility element actually under a point target, if any"
+    },
+    "pre_observation_id": {
+      "type": "string"
+    },
+    "post_observation": {
+      "$ref": "observation.schema.json"
+    },
+    "terminal": {
+      "type": "object",
+      "properties": {
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        }
+      }
+    },
+    "reconciliation": {
+      "type": "object",
+      "properties": {
+        "effect": {
+          "enum": [
+            "applied",
+            "not_applied",
+            "unknown"
+          ]
+        },
+        "evidence_observation_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "audit_entry_hash": {
+      "type": "string"
+    }
+  }
+}

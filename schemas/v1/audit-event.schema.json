@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/smfworks/vanta-desk/schemas/v1/audit-event.schema.json",
+  "title": "AuditEvent",
+  "type": "object",
+  "required": [
+    "id",
+    "timestamp",
+    "session_id",
+    "caller",
+    "event_type",
+    "outcome",
+    "prev_hash",
+    "entry_hash"
+  ],
+  "properties": {
+    "id": {
+      "type": "integer"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "caller": {
+      "type": "string",
+      "description": "Caller identity, e.g. MCP client name or gateway bot id"
+    },
+    "bot_id": {
+      "type": "string"
+    },
+    "event_type": {
+      "enum": [
+        "session.created",
+        "session.revoked",
+        "observe",
+        "action.decided",
+        "action.dispatched",
+        "action.finished",
+        "action.reconciled",
+        "approval.requested",
+        "approval.granted",
+        "approval.denied",
+        "approval.expired",
+        "guard.paused",
+        "stop.triggered",
+        "audit.lockdown",
+        "node.registered"
+      ]
+    },
+    "plane": {
+      "enum": [
+        "computer",
+        "browser",
+        "terminal",
+        "control"
+      ]
+    },
+    "action_type": {
+      "type": "string"
+    },
+    "scope": {
+      "type": "string"
+    },
+    "outcome": {
+      "enum": [
+        "allow",
+        "block",
+        "require_approval",
+        "modify"
+      ]
+    },
+    "code": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string",
+      "description": "Redacted"
+    },
+    "action_id": {
+      "type": "string"
+    },
+    "observation_id": {
+      "type": "string"
+    },
+    "args_sha256": {
+      "type": "string"
+    },
+    "evidence_sha256": {
+      "type": "string",
+      "description": "SHA-256 of the redacted frame or output"
+    },
+    "prev_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "entry_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  }
+}
