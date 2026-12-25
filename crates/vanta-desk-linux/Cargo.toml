@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Linux Computer plane adapter for Vanta Desk (Wayland portals, X11, and AT-SPI2)"
+description = "Linux Computer plane adapter for Vanta Desk (Wayland portals, Hyprland IPC, uinput, X11, and AT-SPI2)"
 
 [dependencies]
 base64.workspace = true
@@ -20,5 +20,6 @@ vanta-desk-core.workspace = true
 vanta-desk-protocol.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 x11rb.workspace = true
 zbus.workspace = true

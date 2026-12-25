@@ -189,12 +189,14 @@ fn run_doctor() {
                     .map_or_else(|| "unknown".to_string(), |v| v.to_string()),
             );
             println!(
-                "helpers:    grim={}, ydotool={}, wtype={}, pw-record={}, /dev/uinput={}",
+                "helpers:    hyprland_ipc={}, gstreamer_pipewire={}, grim={}, uinput_writable={}, ydotool={}, wtype={}, pw-record={}",
+                probe.helpers.hyprland_ipc,
+                probe.helpers.gstreamer_pipewire,
                 probe.helpers.grim,
+                probe.helpers.uinput_accessible,
                 probe.helpers.ydotool,
                 probe.helpers.wtype,
                 probe.helpers.pw_record,
-                probe.helpers.uinput_accessible,
             );
             println!(
                 "computer:   recommended={:?} ({})",

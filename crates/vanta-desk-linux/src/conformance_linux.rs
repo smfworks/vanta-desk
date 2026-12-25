@@ -8,12 +8,21 @@ use vanta_desk_protocol::{
 };
 
 use crate::atspi::{find_node_by_ref, hit_test_point, rect_center, stable_element_ref};
+use crate::hyprland::{parse_hyprland_clients, parse_hyprland_monitors};
 use crate::probe::{
     AtSpiStatus, HelperTools, LinuxCompositor, LinuxSessionProbe, PortalCapabilities,
     RecommendedBackend, SessionEnvSnapshot,
 };
 use crate::sensitive::{classify_sensitive_state, redact_rgba_and_encode_png};
-use crate::wayland::{UinputFallbackConfig, WaylandPortalConfig, validate_wayland_input_readiness};
+use crate::uinput::{
+    KEY_LEFTCTRL, KEY_LEFTSHIFT, check_uinput_opt_in, key_name_to_evdev, plan_hotkey_events,
+    scale_to_abs,
+};
+use crate::wayland::{
+    UinputFallbackConfig, WaylandCaptureMode, WaylandPortalConfig, decode_png_to_rgba,
+    parse_portal_response_code, predict_portal_request_path, select_wayland_capture_mode,
+    validate_wayland_input_readiness,
+};
 
 fn run_case<F>(name: &str, f: F) -> ConformanceCaseResult
 where
@@ -272,6 +281,146 @@ pub fn run_linux_conformance_checks() -> Vec<ConformanceCaseResult> {
                 return Err("hybrid hit element mismatch".to_string());
             }
             Ok("Hybrid target resolves semantic element_ref to center point and reports hit element".to_string())
+        }),
+        run_case("linux_hyprland_ipc_json_parsing", || {
+            let monitors_json = r#"[{"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.5,"focused":true}]"#;
+            let (displays, scale) = parse_hyprland_monitors(monitors_json)
+                .map_err(|e| format!("monitor parse failed: {e}"))?;
+            if displays.len() != 1
+                || displays[0].display_id != "hypr:DP-1"
+                || (scale - 1.5).abs() > f64::EPSILON
+            {
+                return Err(format!("unexpected displays/scale: {displays:?} / {scale}"));
+            }
+            let clients_json = r#"[
+                {"address":"0xabc","class":"foot","title":"Shell","at":[10,20],"size":[900,600],"mapped":true,"hidden":false,"focusHistoryID":0},
+                {"address":"0xdef","class":"Bitwarden","title":"Vault","at":[50,50],"size":[700,500],"mapped":true,"hidden":false,"focusHistoryID":1}
+            ]"#;
+            let active_json = r#"{"address":"0xabc"}"#;
+            let (windows, focused) = parse_hyprland_clients(clients_json, Some(active_json))
+                .map_err(|e| format!("clients parse failed: {e}"))?;
+            if windows.len() != 2
+                || focused.as_deref() != Some("hypr:0xabc")
+                || windows[1].protected != Some(true)
+            {
+                return Err(format!(
+                    "unexpected windows/focus: {windows:?} / {focused:?}"
+                ));
+            }
+            Ok(
+                "Hyprland IPC monitors, scale, clients, focus, and protected app parsed cleanly"
+                    .to_string(),
+            )
+        }),
+        run_case("linux_wayland_portal_response_parsing", || {
+            parse_portal_response_code(0, "Start").map_err(|e| e.to_string())?;
+            let cancelled = parse_portal_response_code(1, "Start").unwrap_err();
+            if cancelled.code() != ErrorCode::DeskPermissionMissing {
+                return Err(format!(
+                    "expected DESK_PERMISSION_MISSING, got {:?}",
+                    cancelled.code()
+                ));
+            }
+            let failed = parse_portal_response_code(2, "Start").unwrap_err();
+            if failed.code() != ErrorCode::DeskBackendUnavailable {
+                return Err(format!(
+                    "expected DESK_BACKEND_UNAVAILABLE, got {:?}",
+                    failed.code()
+                ));
+            }
+            let predicted = predict_portal_request_path(":1.99", "vanta_req");
+            if predicted != "/org/freedesktop/portal/desktop/request/1_99/vanta_req" {
+                return Err(format!("unexpected request path: {predicted}"));
+            }
+            Ok(
+                "XDG portal Request::Response codes (0/1/2) and request path prediction verified"
+                    .to_string(),
+            )
+        }),
+        run_case("linux_evdev_keycode_and_hotkey_mapping", || {
+            let enter = key_name_to_evdev("Return").ok_or("missing Return")?;
+            let upper_a = key_name_to_evdev("A").ok_or("missing A")?;
+            if enter.keycode != 28 || enter.shift || upper_a.keycode != 30 || !upper_a.shift {
+                return Err(format!("unexpected evdev mapping: {enter:?}, {upper_a:?}"));
+            }
+            let plan = plan_hotkey_events(&["Ctrl", "Shift", "v"]).map_err(|e| e.to_string())?;
+            let expected = vec![
+                (KEY_LEFTCTRL, true),
+                (KEY_LEFTSHIFT, true),
+                (47, true),
+                (47, false),
+                (KEY_LEFTSHIFT, false),
+                (KEY_LEFTCTRL, false),
+            ];
+            if plan != expected {
+                return Err(format!("unexpected hotkey plan: {plan:?}"));
+            }
+            if scale_to_abs(0.0, 0, 1920) != 0 || scale_to_abs(1919.0, 0, 1920) != 65_535 {
+                return Err("absolute coordinate scaling mismatch".to_string());
+            }
+            Ok("Evdev keycodes, shift flags, hotkey press/release ordering, and abs scaling verified".to_string())
+        }),
+        run_case("linux_uinput_fail_closed_guard", || {
+            let err_off = check_uinput_opt_in(false, "/dev/uinput", true).unwrap_err();
+            if err_off.code() != ErrorCode::DeskPermissionMissing {
+                return Err(format!(
+                    "expected DESK_PERMISSION_MISSING when disabled, got {:?}",
+                    err_off.code()
+                ));
+            }
+            let err_perm = check_uinput_opt_in(true, "/dev/uinput", false).unwrap_err();
+            if err_perm.code() != ErrorCode::DeskPermissionMissing {
+                return Err(format!(
+                    "expected DESK_PERMISSION_MISSING when unwritable, got {:?}",
+                    err_perm.code()
+                ));
+            }
+            check_uinput_opt_in(true, "/dev/uinput", true).map_err(|e| e.to_string())?;
+            Ok("uinput fails closed with DESK_PERMISSION_MISSING unless explicitly opted in and writable".to_string())
+        }),
+        run_case("linux_wayland_capture_mode_and_png_decode", || {
+            let cfg = WaylandPortalConfig::with_defaults();
+            let hypr_mode = select_wayland_capture_mode(
+                LinuxCompositor::Hyprland,
+                &PortalCapabilities::default(),
+                &HelperTools {
+                    grim: true,
+                    ..Default::default()
+                },
+                &cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            if hypr_mode != WaylandCaptureMode::WlrootsGrim {
+                return Err(format!(
+                    "expected WlrootsGrim on Hyprland, got {hypr_mode:?}"
+                ));
+            }
+            let gnome_mode = select_wayland_capture_mode(
+                LinuxCompositor::GnomeMutter,
+                &PortalCapabilities {
+                    screen_cast_version: Some(4),
+                    ..Default::default()
+                },
+                &HelperTools {
+                    grim: true,
+                    ..Default::default()
+                },
+                &cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            if gnome_mode != WaylandCaptureMode::PortalPipeWire {
+                return Err(format!(
+                    "expected PortalPipeWire on GNOME, got {gnome_mode:?}"
+                ));
+            }
+            let mut px = vec![12, 34, 56, 255, 78, 90, 12, 255, 1, 2, 3, 255, 4, 5, 6, 255];
+            let (png_bytes, _) =
+                redact_rgba_and_encode_png(2, 2, &mut px, &[]).map_err(|e| e.to_string())?;
+            let (w, h, rgba) = decode_png_to_rgba(&png_bytes).map_err(|e| e.to_string())?;
+            if (w, h) != (2, 2) || rgba != px {
+                return Err("Wayland PNG->RGBA roundtrip mismatch".to_string());
+            }
+            Ok("Wayland capture mode selection (wlroots grim vs portal PipeWire) and PNG->RGBA decode verified".to_string())
         }),
     ]
 }
