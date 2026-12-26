@@ -147,6 +147,12 @@ impl WindowsComputerAdapter {
             !self.probe.input_desktop_accessible && focused_window.is_none() && windows.is_empty();
         let sensitive_state =
             classify_sensitive_state(focused_window, ax_tree.as_ref(), secure_desktop);
+        if sensitive_state == vanta_desk_protocol::SensitiveState::Unknown {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSensitiveSurface,
+                "accessibility evidence unavailable",
+            ));
+        }
 
         // Compute display-relative redaction rectangles for protected windows & password controls.
         let mut redactions = Vec::new();

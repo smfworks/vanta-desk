@@ -57,6 +57,20 @@ impl DeskError {
     }
 }
 
+/// Single-use capability passed only to the adapter during operator-approved capture.
+pub struct CapturePermit(());
+
+/// Authenticated, audited grant consumed by exactly one call to the runtime.
+pub struct CaptureGrant {
+    issuer: Arc<()>,
+    session_id: String,
+    approval_id: String,
+    expires: DateTime<Utc>,
+    backend: BackendKind,
+}
+
+pub const MISSING_ACCESSIBILITY: &str = "accessibility evidence unavailable";
+
 /// Output returned by an adapter after executing a computer or browser action.
 #[derive(Debug, Clone)]
 pub struct ActionExecution {
@@ -71,6 +85,15 @@ pub trait ComputerAdapter: Send + Sync {
 
     /// Captures a fresh observation snapshot for `session_id`.
     fn observe(&self, session_id: &str) -> Result<Observation, DeskError>;
+
+    /// Only Linux adapters opt in to handling missing accessibility evidence.
+    fn observe_approved(
+        &self,
+        session_id: &str,
+        _permit: CapturePermit,
+    ) -> Result<Observation, DeskError> {
+        self.observe(session_id)
+    }
 
     /// Executes a computer-plane action after all policy and freshness checks have passed.
     fn execute_computer_action(&self, req: &ActionRequest) -> Result<ActionExecution, DeskError>;
@@ -387,6 +410,19 @@ impl Session {
         }
     }
 
+    fn filter_observation(&self, obs: &mut Observation, approved: bool) -> Result<(), DeskError> {
+        if !approved && obs.sensitive_state == SensitiveState::Unknown {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSensitiveSurface,
+                "sensitive state unavailable",
+            ));
+        }
+        if self.scope_state(CapabilityScope::DeskAccessibilityRead) != ScopeState::Allow {
+            obs.accessibility_tree = None;
+        }
+        Ok(())
+    }
+
     /// Sets a capability scope state on this session.
     pub fn set_scope(&mut self, scope: CapabilityScope, state: ScopeState) {
         self.scopes.insert(scope, state);
@@ -428,6 +464,26 @@ pub struct ActiveSession {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Shared independently of the runtime lock so a busy adapter can be interrupted.
+#[derive(Clone, Default)]
+pub struct SessionCancellations(Arc<Mutex<HashMap<String, SessionCancelHandle>>>);
+
+impl SessionCancellations {
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(SessionCancelHandle::is_cancelled)
+    }
+
+    pub fn cancel(&self, id: &str) {
+        if let Some(handle) = self.0.lock().unwrap().get(id) {
+            handle.cancel();
+        }
+    }
+}
+
 /// Core runtime coordinating sessions, policy, freshness guard, approvals, journal, and adapters.
 pub struct DeskRuntime<A: ComputerAdapter> {
     adapter: A,
@@ -437,8 +493,10 @@ pub struct DeskRuntime<A: ComputerAdapter> {
     approvals: ApprovalAuthority,
     freshness_policy: FreshnessPolicy,
     sessions: HashMap<String, Session>,
-    session_cancels: HashMap<String, SessionCancelHandle>,
+    session_cancels: SessionCancellations,
     observations: HashMap<String, Observation>,
+    capture_operator_tag: Option<[u8; 32]>,
+    capture_issuer: Arc<()>,
     stopped: bool,
     audit_locked: bool,
 }
@@ -460,8 +518,10 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
             approvals,
             freshness_policy,
             sessions: HashMap::new(),
-            session_cancels: HashMap::new(),
+            session_cancels: SessionCancellations::default(),
             observations: HashMap::new(),
+            capture_operator_tag: None,
+            capture_issuer: Arc::new(()),
             stopped: false,
             audit_locked: false,
         }
@@ -546,6 +606,9 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
 
         self.sessions.insert(session_id.clone(), session);
         self.session_cancels
+            .0
+            .lock()
+            .unwrap()
             .insert(session_id.clone(), SessionCancelHandle::new());
 
         Ok(IssuedSession {
@@ -564,12 +627,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                 "unknown bearer token",
             ));
         };
-        if rec.revoked_at.is_some()
-            || self
-                .session_cancels
-                .get(&rec.session_id)
-                .is_some_and(SessionCancelHandle::is_cancelled)
-        {
+        if rec.revoked_at.is_some() || self.session_cancels.is_cancelled(&rec.session_id) {
             return Err(DeskError::protocol(
                 ErrorCode::DeskSessionRevoked,
                 "session has been revoked",
@@ -600,10 +658,19 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
         })
     }
 
+    pub fn cancellations(&self) -> SessionCancellations {
+        self.session_cancels.clone()
+    }
+
     /// Returns the cancellation handle for `session_id`, if registered.
     #[must_use]
     pub fn session_cancel_handle(&self, session_id: &str) -> Option<SessionCancelHandle> {
-        self.session_cancels.get(session_id).cloned()
+        self.session_cancels
+            .0
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
     }
 
     /// Verifies the hash-chained audit log and enters lockdown if tampering is detected.
@@ -690,15 +757,18 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
         })?;
         let sid = session.session_id.clone();
         self.sessions.insert(sid.clone(), session);
-        self.session_cancels.entry(sid).or_default();
+        self.session_cancels
+            .0
+            .lock()
+            .unwrap()
+            .entry(sid)
+            .or_default();
         Ok(())
     }
 
     /// Immediately revokes a session and releases any held inputs.
     pub fn revoke_session(&mut self, session_id: &str) -> Result<(), DeskError> {
-        if let Some(handle) = self.session_cancels.get(session_id) {
-            handle.cancel();
-        }
+        self.session_cancels.cancel(session_id);
         let _ = self.journal.revoke_session(session_id, Utc::now())?;
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.revoked = true;
@@ -727,7 +797,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
     /// Triggers emergency stop, refusing all subsequent actions and releasing held inputs.
     pub fn trigger_emergency_stop(&mut self) -> Result<(), DeskError> {
         self.stopped = true;
-        for handle in self.session_cancels.values() {
+        for handle in self.session_cancels.0.lock().unwrap().values() {
             handle.cancel();
         }
         self.adapter.release_all()?;
@@ -778,11 +848,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                 if session.revoked || now > session.expires_at {
                     return false;
                 }
-                if self
-                    .session_cancels
-                    .get(&session.session_id)
-                    .is_some_and(SessionCancelHandle::is_cancelled)
-                {
+                if self.session_cancels.is_cancelled(&session.session_id) {
                     return false;
                 }
                 !self
@@ -814,16 +880,154 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
 
     /// Captures and caches a fresh observation for `session_id`.
     pub fn observe(&mut self, session_id: &str) -> Result<Observation, DeskError> {
+        self.capture(session_id, None)
+    }
+
+    fn operator_mac(&self, secret: &str) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.approvals.secret).expect("fixed length key");
+        mac.update(b"capture-operator\0");
+        mac.update(secret.as_bytes());
+        mac
+    }
+
+    /// Configure at daemon startup. Store only a keyed verifier.
+    pub fn set_capture_operator(&mut self, secret: Option<&str>) {
+        self.capture_issuer = Arc::new(());
+        self.capture_operator_tag = secret
+            .filter(|s| s.len() >= 32 && s.trim() == *s)
+            .map(|s| self.operator_mac(s).finalize().into_bytes().into());
+    }
+
+    pub fn capture_operator_configured(&self) -> bool {
+        self.capture_operator_tag.is_some()
+    }
+
+    pub fn authenticate_capture_operator(&self, secret: Option<&str>) -> bool {
+        secret
+            .zip(self.capture_operator_tag)
+            .is_some_and(|(s, tag)| self.operator_mac(s).verify_slice(&tag).is_ok())
+    }
+
+    /// Bind a full-screen request to this backend and session.
+    pub fn capture_digest(&self, session_id: &str, approval_id: &str) -> String {
+        canonical_args_sha256(&serde_json::json!({
+            "capture":approval_id,"session":session_id,"backend":self.adapter.backend_kind(),
+            "scope":CapabilityScope::DeskScreenObserve.as_str()
+        }))
+    }
+
+    /// Authenticate and record the decision before issuing a non-serializable grant.
+    pub fn approve_capture(
+        &mut self,
+        secret: Option<&str>,
+        session_id: &str,
+        approval_id: &str,
+        expires: DateTime<Utc>,
+        digest: &str,
+    ) -> Result<CaptureGrant, DeskError> {
+        let backend = self.adapter.backend_kind();
+        if !self.authenticate_capture_operator(secret)
+            || !matches!(backend, BackendKind::X11 | BackendKind::WaylandPortal)
+            || self.capture_digest(session_id, approval_id) != digest
+            || expires <= Utc::now()
+        {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskApprovalInvalid,
+                "invalid capture approval",
+            ));
+        }
+        self.check_capture(session_id)?;
+        self.verify_audit_integrity()?;
+        self.journal.append_audit_event(&NewAuditEvent {
+            session_id: session_id.into(),
+            caller: "capture-operator".into(),
+            bot_id: None,
+            event_type: AuditEventType::ApprovalGranted,
+            plane: Some(AuditPlane::Computer),
+            action_type: Some("desk.observe".into()),
+            scope: Some(CapabilityScope::DeskScreenObserve.as_str().into()),
+            outcome: AuditOutcome::Allow,
+            code: None,
+            reason: Some("one screen capture without accessibility evidence".into()),
+            action_id: Some(approval_id.into()),
+            observation_id: None,
+            args_sha256: Some(digest.into()),
+            evidence_sha256: None,
+        })?;
+        Ok(CaptureGrant {
+            issuer: self.capture_issuer.clone(),
+            session_id: session_id.into(),
+            approval_id: approval_id.into(),
+            expires,
+            backend,
+        })
+    }
+
+    pub fn capture_after_approval(
+        &mut self,
+        grant: CaptureGrant,
+    ) -> Result<Observation, DeskError> {
+        if !Arc::ptr_eq(&grant.issuer, &self.capture_issuer)
+            || grant.backend != self.adapter.backend_kind()
+        {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskApprovalInvalid,
+                "capture authorization changed",
+            ));
+        }
+        self.capture(&grant.session_id, Some((&grant.approval_id, grant.expires)))
+    }
+
+    fn check_capture(&self, session_id: &str) -> Result<(), DeskError> {
+        if self.audit_locked {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskAuditLockdown,
+                "audit lockdown",
+            ));
+        }
+        if self.stopped {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskStopped,
+                "emergency stop active",
+            ));
+        }
         let session = self.validate_session(session_id)?;
-        let caller = session.caller.clone();
-        if session.scope_state(CapabilityScope::DeskScreenObserve) == ScopeState::Off {
+        if session.scope_state(CapabilityScope::DeskScreenObserve) != ScopeState::Allow {
             return Err(DeskError::protocol(
                 ErrorCode::DeskScopeDenied,
-                "desk.screen.observe is Off",
+                "desk.screen.observe requires Allow",
             ));
         }
 
-        let obs = self.adapter.observe(session_id)?;
+        Ok(())
+    }
+
+    fn capture(
+        &mut self,
+        session_id: &str,
+        approval: Option<(&str, chrono::DateTime<Utc>)>,
+    ) -> Result<Observation, DeskError> {
+        let check = || {
+            self.check_capture(session_id)?;
+            if approval.is_some_and(|(_, deadline)| Utc::now() >= deadline) {
+                return Err(DeskError::protocol(
+                    ErrorCode::DeskApprovalExpired,
+                    "capture approval expired",
+                ));
+            }
+            Ok::<_, DeskError>(())
+        };
+        check()?;
+        let session = self.validate_session(session_id)?;
+        let caller = session.caller.clone();
+        let mut obs = if approval.is_some() {
+            self.adapter
+                .observe_approved(session_id, CapturePermit(()))?
+        } else {
+            self.adapter.observe(session_id)?
+        };
+        check()?;
+        session.filter_observation(&mut obs, approval.is_some())?;
         self.journal.append_audit_event(&NewAuditEvent {
             session_id: session_id.to_string(),
             caller,
@@ -835,13 +1039,16 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
             outcome: AuditOutcome::Allow,
             code: None,
             reason: Some("desktop observation captured".to_string()),
-            action_id: None,
+            action_id: approval.map(|(id, _)| id.to_owned()),
             observation_id: Some(obs.observation_id.clone()),
             args_sha256: None,
             evidence_sha256: Some(obs.screen_hash.clone()),
         })?;
-        self.observations
-            .insert(obs.observation_id.clone(), obs.clone());
+        check()?;
+        if approval.is_none() {
+            self.observations
+                .insert(obs.observation_id.clone(), obs.clone());
+        }
         Ok(obs)
     }
 
@@ -849,21 +1056,25 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
     pub fn observe_browser(&mut self, session_id: &str) -> Result<Observation, DeskError> {
         let session = self.validate_session(session_id)?;
         let caller = session.caller.clone();
-        if session.scope_state(CapabilityScope::DeskBrowserControl) == ScopeState::Off
-            && session.scope_state(CapabilityScope::DeskBrowserNavigate) == ScopeState::Off
-        {
+        let Some(scope) = [
+            CapabilityScope::DeskBrowserControl,
+            CapabilityScope::DeskBrowserNavigate,
+        ]
+        .into_iter()
+        .find(|scope| session.scope_state(*scope) == ScopeState::Allow) else {
             return Err(DeskError::protocol(
                 ErrorCode::DeskScopeDenied,
-                "browser scopes are Off",
+                "browser observation requires Allow",
             ));
-        }
+        };
         let Some(browser) = self.browser.as_deref() else {
             return Err(DeskError::protocol(
                 ErrorCode::DeskBackendUnavailable,
                 "browser adapter not configured",
             ));
         };
-        let obs = browser.observe_browser(session_id)?;
+        let mut obs = browser.observe_browser(session_id)?;
+        session.filter_observation(&mut obs, false)?;
         self.journal.append_audit_event(&NewAuditEvent {
             session_id: session_id.to_string(),
             caller,
@@ -871,7 +1082,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
             event_type: AuditEventType::Observe,
             plane: Some(AuditPlane::Browser),
             action_type: None,
-            scope: Some(CapabilityScope::DeskBrowserControl.as_str().to_string()),
+            scope: Some(scope.as_str().to_string()),
             outcome: AuditOutcome::Allow,
             code: None,
             reason: Some("browser observation captured".to_string()),
@@ -1016,7 +1227,12 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                 ));
             };
 
-            let Some(cited) = self.observations.get(obs_id).cloned() else {
+            let Some(cited) = self
+                .observations
+                .get(obs_id)
+                .filter(|obs| obs.session_id == session_id && obs.plane == req.plane)
+                .cloned()
+            else {
                 return Ok(self.denied_result(
                     req,
                     &scope_name,
@@ -1212,11 +1428,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
                     None,
                 ));
             };
-            let cancel_handle = self
-                .session_cancels
-                .get(session_id)
-                .cloned()
-                .unwrap_or_default();
+            let cancel_handle = self.session_cancel_handle(session_id).unwrap_or_default();
             match terminal.exec_with_cancel(req, &cancel_handle) {
                 Ok(term_out) => {
                     let evidence_hash = sha256_hex(term_out.stdout.as_bytes());
@@ -1524,10 +1736,7 @@ impl<A: ComputerAdapter> DeskRuntime<A> {
             ));
         };
         if session.revoked
-            || self
-                .session_cancels
-                .get(session_id)
-                .is_some_and(SessionCancelHandle::is_cancelled)
+            || self.session_cancels.is_cancelled(session_id)
             || self.journal.is_session_revoked(session_id)?
         {
             return Err(DeskError::protocol(

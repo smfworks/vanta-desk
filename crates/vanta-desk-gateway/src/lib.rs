@@ -24,6 +24,7 @@ use crate::console::CONSOLE_HTML;
 use crate::http::{
     HttpParseError, read_http_request, write_http_response, write_sse_frame, write_sse_headers,
 };
+#[cfg(test)]
 use crate::rpc::dispatch_rpc;
 
 /// Environment variable checked for a preconfigured gateway Bearer token.
@@ -92,7 +93,7 @@ pub struct ApprovalCard {
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_hash: Option<String>,
-    pub request: ActionRequest,
+    pub request: Option<ActionRequest>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub status: ApprovalStatus,
@@ -133,6 +134,13 @@ impl<A: ComputerAdapter> GatewayState<A> {
             next_event_id: 1,
             events: VecDeque::with_capacity(MAX_EVENT_HISTORY),
         }
+    }
+
+    pub fn configure_operator(&mut self, gateway: &str, secret: String) {
+        let secret = Zeroizing::new(secret);
+        let distinct = !constant_time_eq(secret.as_bytes(), gateway.as_bytes());
+        self.runtime
+            .set_capture_operator(distinct.then_some(secret.as_str()));
     }
 
     pub fn publish_event(&mut self, event_type: &str, data: Value) -> u64 {
@@ -266,11 +274,15 @@ impl<A: ComputerAdapter + 'static> GatewayServer<A> {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
 
+        let mut state = GatewayState::new(runtime, config.adapter_label);
+        if let Ok(secret) = std::env::var("VANTA_DESK_CAPTURE_OPERATOR_TOKEN") {
+            state.configure_operator(&token, secret);
+        }
         Ok(Self {
             listener,
             addr,
             token,
-            state: Arc::new(Mutex::new(GatewayState::new(runtime, config.adapter_label))),
+            state: Arc::new(Mutex::new(state)),
             shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -323,6 +335,7 @@ fn accept_loop<A: ComputerAdapter + 'static>(
     state: Arc<Mutex<GatewayState<A>>>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let cancellations = state.lock().unwrap().runtime.cancellations();
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -334,9 +347,10 @@ fn accept_loop<A: ComputerAdapter + 'static>(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                 let tok = Arc::clone(&token);
                 let st = Arc::clone(&state);
+                let cancels = cancellations.clone();
                 let sd = Arc::clone(&shutdown);
                 thread::spawn(move || {
-                    handle_connection(stream, &tok, &st, &sd);
+                    handle_connection(stream, &tok, &st, &cancels, &sd);
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -359,10 +373,35 @@ fn authorize_bearer(headers: &HashMap<String, String>, expected_token: &str) -> 
     constant_time_eq(provided.trim().as_bytes(), expected_token.as_bytes())
 }
 
+fn dispatch_authenticated<A: ComputerAdapter>(
+    state: &Mutex<GatewayState<A>>,
+    cancellations: &vanta_desk_core::SessionCancellations,
+    body: &[u8],
+    secret: Option<&str>,
+) -> Value {
+    // Signal before waiting for execution to finish. Normal dispatch persists revocation.
+    if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+        if payload["jsonrpc"] == "2.0" && payload["method"] == "desk.session.revoke" {
+            if let Some(id) = payload["params"]["session_id"].as_str() {
+                cancellations.cancel(id);
+            }
+        }
+    }
+    match state.lock() {
+        Ok(mut guard) => rpc::dispatch_with_operator_token(&mut guard, body, secret),
+        Err(_) => json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32603, "message": "gateway state lock poisoned" }
+        }),
+    }
+}
+
 fn handle_connection<A: ComputerAdapter>(
     mut stream: TcpStream,
     expected_token: &str,
     state: &Arc<Mutex<GatewayState<A>>>,
+    cancellations: &vanta_desk_core::SessionCancellations,
     shutdown: &Arc<AtomicBool>,
 ) {
     let req = match read_http_request(&mut stream) {
@@ -422,14 +461,14 @@ fn handle_connection<A: ComputerAdapter>(
                 );
                 return;
             }
-            let response = match state.lock() {
-                Ok(mut guard) => dispatch_rpc(&mut guard, &req.body),
-                Err(_) => json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32603, "message": "gateway state lock poisoned" }
-                }),
-            };
+            let response = dispatch_authenticated(
+                state,
+                cancellations,
+                &req.body,
+                req.headers
+                    .get("x-desk-capture-operator")
+                    .map(String::as_str),
+            );
             let body = response.to_string();
             let _ =
                 write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
@@ -660,6 +699,7 @@ mod tests {
                         "caller": "integration-test",
                         "scopes": {
                             "desk.screen.observe": "allow",
+                            "desk.accessibility.read": "allow",
                             "desk.input.pointer": "ask"
                         },
                         "ttl_seconds": 300
@@ -1032,4 +1072,110 @@ mod tests {
 
         gw.shutdown();
     }
+    use vanta_desk_core::{Session, conformance::ConformanceAdapter};
+    use vanta_desk_protocol::{CapabilityScope::*, ErrorCode, ScopeState::*, SensitiveState};
+
+    fn security_runtime(journal: ActionJournal) -> DeskRuntime<MockComputerAdapter> {
+        DeskRuntime::new(
+            MockComputerAdapter::new(),
+            journal,
+            ApprovalAuthority::new([1; 32]),
+            FreshnessPolicy::default(),
+        )
+    }
+    fn test_session() -> Session {
+        Session::new("test", "client", chrono::Duration::minutes(5))
+    }
+
+    #[test]
+    fn observation_requires_allow_and_filters_cached_tree() {
+        for read in [Off, Ask, Allow] {
+            let mut rt = security_runtime(ActionJournal::open_in_memory().unwrap());
+            let mut session = test_session();
+            session.set_scope(DeskScreenObserve, Allow);
+            session.set_scope(DeskAccessibilityRead, read);
+            rt.register_session(session).unwrap();
+            let obs = rt.observe("test").unwrap();
+            assert_eq!(obs.accessibility_tree.is_some(), read == Allow);
+            assert_eq!(
+                rt.get_observation(&obs.observation_id)
+                    .unwrap()
+                    .accessibility_tree
+                    .is_some(),
+                read == Allow
+            );
+            rt.adapter().set_sensitive_state(SensitiveState::Unknown);
+            assert_eq!(
+                rt.observe("test").unwrap_err().code(),
+                ErrorCode::DeskSensitiveSurface
+            );
+        }
+        let mut rt = security_runtime(ActionJournal::open_in_memory().unwrap());
+        let mut session = test_session();
+        for scope in [DeskScreenObserve, DeskBrowserControl, DeskBrowserNavigate] {
+            session.set_scope(scope, Ask);
+        }
+        rt.register_session(session).unwrap();
+        assert_eq!(
+            rt.observe("test").unwrap_err().code(),
+            ErrorCode::DeskScopeDenied
+        );
+        assert_eq!(
+            rt.observe_browser("test").unwrap_err().code(),
+            ErrorCode::DeskScopeDenied
+        );
+    }
+
+    #[test]
+    fn revoke_signals_while_execution_holds_gateway_lock() {
+        let mut rt = security_runtime(ActionJournal::open_in_memory().unwrap());
+        rt.register_session(test_session()).unwrap();
+        let handle = rt.session_cancel_handle("test").unwrap();
+        let cancellations = rt.cancellations();
+        let state = Mutex::new(GatewayState::new(rt, "mock"));
+        thread::scope(|scope| {
+            let guard = state.lock().unwrap();
+            let task=scope.spawn(||dispatch_authenticated(&state,&cancellations,br#"{"jsonrpc":"2.0","method":"desk.session.revoke","params":{"session_id":"test"}}"#,None));
+            let start = std::time::Instant::now();
+            while !handle.is_cancelled() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let signaled = handle.is_cancelled();
+            drop(guard);
+            assert_eq!(task.join().unwrap()["result"]["revoked"], true);
+            assert!(signaled);
+        });
+    }
+
+    #[test]
+    fn failed_audit_keeps_approval_pending() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut rt = security_runtime(ActionJournal::open(file.path()).unwrap());
+        let mut session = test_session();
+        session.set_scope(DeskScreenObserve, Allow);
+        session.set_scope(DeskAccessibilityRead, Allow);
+        session.set_scope(DeskInputPointer, Ask);
+        rt.register_session(session).unwrap();
+        let obs = rt.observe("test").unwrap();
+        let mut state = GatewayState::new(rt, "mock");
+        let request = json!({"jsonrpc":"2.0","method":"desk.act","params":{"session_id":"test","plane":"computer","action_type":"pointer.click","observation_id":obs.observation_id,"target":{"kind":"element","element_ref":"el_btn_save"},"args":{"button":"left"}}});
+        let result = dispatch_rpc(&mut state, request.to_string().as_bytes());
+        let id = result["result"]["approval_card"]["approval_id"]
+            .as_str()
+            .unwrap();
+        rusqlite::Connection::open(file.path()).unwrap().execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
+        for decision in ["approve", "deny", "expire"] {
+            if decision == "expire" {
+                state.approvals.get_mut(id).unwrap().expires_at =
+                    chrono::Utc::now() - chrono::Duration::seconds(1);
+            }
+            let request = json!({"jsonrpc":"2.0","method":"desk.approvals.resolve","params":{"approval_id":id,"decision":decision,"execute":true}});
+            let response = dispatch_rpc(&mut state, request.to_string().as_bytes());
+            assert_eq!(response["error"]["code"], -32603);
+            assert_eq!(state.approvals[id].status, ApprovalStatus::Pending);
+        }
+    }
 }
+
+#[cfg(test)]
+mod capture_tests;

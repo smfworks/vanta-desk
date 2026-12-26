@@ -22,3 +22,5 @@ zeroize.workspace = true
 
 [dev-dependencies]
 vanta-desk-mock.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true

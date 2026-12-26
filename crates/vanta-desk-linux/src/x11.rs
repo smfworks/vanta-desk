@@ -458,10 +458,25 @@ pub mod live {
             ax_tree: Option<AxNode>,
             embed_base64: bool,
         ) -> Result<(Observation, Vec<u8>), DeskError> {
+            self.capture(session_id, ax_tree, embed_base64, false)
+        }
+        pub(crate) fn capture(
+            &self,
+            session_id: &str,
+            ax_tree: Option<AxNode>,
+            embed_base64: bool,
+            approved: bool,
+        ) -> Result<(Observation, Vec<u8>), DeskError> {
             let displays = self.enumerate_displays();
             let (windows, focused_window_id) = self.list_windows_and_focus();
             let (sensitive_state, redactions) =
                 classify_sensitive_state(&windows, focused_window_id.as_deref(), ax_tree.as_ref());
+            if ax_tree.is_none() && !approved {
+                return Err(DeskError::protocol(
+                    ErrorCode::DeskSensitiveSurface,
+                    vanta_desk_core::MISSING_ACCESSIBILITY,
+                ));
+            }
 
             let (width, height, mut rgba) = self.capture_root_rgba()?;
             let (png_bytes, screen_hash) =

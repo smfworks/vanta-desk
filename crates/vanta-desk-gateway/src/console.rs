@@ -151,11 +151,13 @@ pub const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
     el.textContent = text;
     el.className = "status-pill " + cls;
   }
-  async function rpc(method, params) {
+  async function rpc(method, params, operatorToken) {
     if (!bearerToken) throw new Error("Not connected (paste Bearer token first)");
+    var headers = { "Content-Type": "application/json", "Authorization": "Bearer " + bearerToken };
+    if (operatorToken) headers["X-Desk-Capture-Operator"] = operatorToken;
     var res = await fetch("/rpc", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + bearerToken },
+      headers: headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: rpcSeq++, method: method, params: params || {} })
     });
     if (res.status === 401) {
@@ -172,9 +174,9 @@ pub const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
     byId("metaHash").textContent = obs.screen_hash || "—";
     byId("metaSensitive").textContent = obs.sensitive_state || "none";
     var box = byId("frameBox");
-    if (obs.frame && obs.frame.base64) {
+    if (obs.frame && obs.frame.data_base64) {
       var mime = obs.frame.media_type === "image/jpeg" ? "image/jpeg" : "image/png";
-      box.innerHTML = "<img alt=\"Redacted desktop observation\" src=\"data:" + mime + ";base64," + obs.frame.base64 + "\">";
+      box.innerHTML = "<img alt=\"Redacted desktop observation\" src=\"data:" + mime + ";base64," + obs.frame.data_base64 + "\">";
     } else {
       box.innerHTML = "<span style=\"color:var(--muted);font-size:13px;\">Observation " + escapeHtml(obs.observation_id || "") + " recorded (no inline image payload).</span>";
     }
@@ -203,6 +205,14 @@ pub const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
           "<button type=\"button\" class=\"secondary\" data-act=\"approve\">Approve Token</button>" +
           "<button type=\"button\" class=\"danger\" data-act=\"deny\">Deny</button>" +
           "</div>";
+        if (card.action_type === "desk.observe") {
+          el.querySelector("[data-act=approve]").remove();
+          el.querySelector("[data-act=approve-run]").textContent = "Approve one capture";
+          el.querySelector("[data-act=approve-run]").onclick = function () { confirmCapture(card, "approve"); };
+          el.querySelector("[data-act=deny]").onclick = function () { confirmCapture(card, "deny"); };
+          list.appendChild(el);
+          return;
+        }
         el.querySelector("[data-act=approve-run]").onclick = function () { resolveCard(card.approval_id, "approve", true); };
         el.querySelector("[data-act=approve]").onclick = function () { resolveCard(card.approval_id, "approve", false); };
         el.querySelector("[data-act=deny]").onclick = function () { resolveCard(card.approval_id, "deny", false); };
@@ -212,9 +222,41 @@ pub const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
       logEvent("error", "approvals.list: " + err.message);
     }
   }
-  async function resolveCard(approvalId, decision, execute) {
+  function confirmCapture(card, decision) {
+    var dialog = document.createElement("dialog");
+    var form = document.createElement("form");
+    form.method = "dialog";
+    var details = document.createElement("p");
+    details.textContent = card.summary + " Session " + card.session_id + " · " + card.approval_id;
+    var token = document.createElement("input");
+    token.type = "password";
+    token.autocomplete = "off";
+    token.placeholder = "Capture operator token";
+    token.required = true;
+    var submit = document.createElement("button");
+    submit.value = "confirm";
+    submit.textContent = decision === "approve" ? "Capture now" : "Deny capture";
+    var cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    cancel.onclick = function () { dialog.close(); };
+    form.append(details, token, submit, cancel);
+    dialog.append(form);
+    dialog.onclose = function () {
+      var secret = token.value;
+      token.value = "";
+      dialog.remove();
+      if (dialog.returnValue === "confirm" && secret) {
+        resolveCard(card.approval_id, decision, decision === "approve", secret);
+      }
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  async function resolveCard(approvalId, decision, execute, operatorToken) {
     try {
-      var res = await rpc("desk.approvals.resolve", { approval_id: approvalId, decision: decision, approver: "console-operator", execute: execute });
+      var res = await rpc("desk.approvals.resolve", { approval_id: approvalId, decision: decision, approver: "console-operator", execute: execute }, operatorToken);
+      if (res && res.observation) renderObservation(res.observation);
       logEvent("approval", approvalId + " -> " + decision + (execute ? " + executed" : ""));
       if (res && res.execution_result && res.execution_result.post_observation) {
         renderObservation(res.execution_result.post_observation);
@@ -324,6 +366,11 @@ pub const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
         byId("metaSession").textContent = activeSessionId;
       }
       var obs = await rpc("desk.observe", { session_id: activeSessionId });
+      if (obs.approval_card) {
+        logEvent("observe", "Waiting for capture operator approval");
+        await refreshApprovals();
+        return;
+      }
       renderObservation(obs);
       logEvent("observe", obs.observation_id + " (" + obs.screen_hash + ")");
       await verifyAudit();

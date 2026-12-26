@@ -223,6 +223,13 @@ impl LinuxComputerAdapter {
 
     /// Captures a live observation and returns `(Observation, redacted_png_bytes)`.
     pub fn observe_with_png(&self, session_id: &str) -> Result<(Observation, Vec<u8>), DeskError> {
+        self.capture(session_id, false)
+    }
+    fn capture(
+        &self,
+        session_id: &str,
+        approved: bool,
+    ) -> Result<(Observation, Vec<u8>), DeskError> {
         #[cfg(target_os = "linux")]
         {
             let ax_tree = if self.config.enable_atspi {
@@ -235,9 +242,15 @@ impl LinuxComputerAdapter {
                 BackendKind::X11 => {
                     let x11 =
                         crate::x11::live::X11Backend::connect(self.config.x11_display.as_deref())?;
-                    let (obs, png_bytes) =
-                        x11.observe_with_png(session_id, ax_tree, self.config.embed_frame_base64)?;
-                    *self.last_observation.lock().expect("obs lock") = Some(obs.clone());
+                    let (obs, png_bytes) = x11.capture(
+                        session_id,
+                        ax_tree,
+                        self.config.embed_frame_base64,
+                        approved,
+                    )?;
+                    if !approved {
+                        *self.last_observation.lock().expect("obs lock") = Some(obs.clone());
+                    }
                     Ok((obs, png_bytes))
                 }
                 BackendKind::WaylandPortal => {
@@ -248,9 +261,15 @@ impl LinuxComputerAdapter {
                             self.config.wayland.clone(),
                         )
                     });
-                    let (obs, png_bytes) =
-                        wl.observe_with_png(session_id, ax_tree, self.config.embed_frame_base64)?;
-                    *self.last_observation.lock().expect("obs lock") = Some(obs.clone());
+                    let (obs, png_bytes) = wl.capture(
+                        session_id,
+                        ax_tree,
+                        self.config.embed_frame_base64,
+                        approved,
+                    )?;
+                    if !approved {
+                        *self.last_observation.lock().expect("obs lock") = Some(obs.clone());
+                    }
                     Ok((obs, png_bytes))
                 }
                 other => Err(DeskError::protocol(
@@ -261,7 +280,7 @@ impl LinuxComputerAdapter {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = session_id;
+            let _ = (session_id, approved);
             Err(DeskError::protocol(
                 ErrorCode::DeskBackendUnavailable,
                 "LinuxComputerAdapter is only available on Linux hosts",
@@ -310,6 +329,13 @@ impl ComputerAdapter for LinuxComputerAdapter {
         self.selected
     }
 
+    fn observe_approved(
+        &self,
+        session_id: &str,
+        _permit: vanta_desk_core::CapturePermit,
+    ) -> Result<Observation, DeskError> {
+        self.capture(session_id, true).map(|(obs, _)| obs)
+    }
     fn observe(&self, session_id: &str) -> Result<Observation, DeskError> {
         let (obs, _png) = self.observe_with_png(session_id)?;
         Ok(obs)

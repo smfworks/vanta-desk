@@ -133,6 +133,12 @@ impl MacosComputerAdapter {
 
         let (sensitive_state, logical_redactions) =
             classify_sensitive_state(&windows, focused_window_id.as_deref(), ax_tree.as_ref());
+        if sensitive_state == vanta_desk_protocol::SensitiveState::Unknown {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSensitiveSurface,
+                "accessibility evidence unavailable",
+            ));
+        }
 
         let raw_png = capture_display_png(selected.index_1based)?;
         let (px_w, px_h, mut rgba) = decode_png_to_rgba(&raw_png)?;

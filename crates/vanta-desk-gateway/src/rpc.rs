@@ -46,6 +46,14 @@ fn rpc_err(id: Value, code: i64, message: impl Into<String>, data: Option<Value>
 
 /// Dispatches a raw JSON-RPC 2.0 request body against `GatewayState`.
 pub fn dispatch_rpc<A: ComputerAdapter>(state: &mut GatewayState<A>, body: &[u8]) -> Value {
+    dispatch_with_operator_token(state, body, None)
+}
+/// Dispatch after gateway authentication, verifying the separate operator credential.
+pub fn dispatch_with_operator_token<A: ComputerAdapter>(
+    state: &mut GatewayState<A>,
+    body: &[u8],
+    secret: Option<&str>,
+) -> Value {
     let payload: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return rpc_err(Value::Null, ERR_PARSE, format!("invalid JSON: {e}"), None),
@@ -68,7 +76,7 @@ pub fn dispatch_rpc<A: ComputerAdapter>(state: &mut GatewayState<A>, body: &[u8]
         "desk.observe" => handle_observe(state, id, &params),
         "desk.act" => handle_act(state, id, &params),
         "desk.approvals.list" => handle_approvals_list(state, id, &params),
-        "desk.approvals.resolve" => handle_approvals_resolve(state, id, &params),
+        "desk.approvals.resolve" => handle_approvals_resolve(state, id, &params, secret),
         "desk.audit.verify" => handle_audit_verify(state, id),
         other => rpc_err(
             id,
@@ -296,6 +304,60 @@ fn resolve_session_id<A: ComputerAdapter>(
     ))
 }
 
+fn request_capture<A: ComputerAdapter>(
+    state: &mut GatewayState<A>,
+    id: Value,
+    session_id: String,
+) -> Value {
+    let now = Utc::now();
+    let aid = format!("capture_{}", Uuid::new_v4().simple());
+    let backend = state.runtime.adapter().backend_kind();
+    let scope = CapabilityScope::DeskScreenObserve.as_str().to_owned();
+    let digest = state.runtime.capture_digest(&session_id, &aid);
+    let card = ApprovalCard {
+        approval_id: aid.clone(),
+        session_id: session_id.clone(),
+        action_id: aid.clone(),
+        action_type: "desk.observe".into(),
+        plane: Plane::Computer,
+        scope: scope.clone(),
+        summary: format!(
+            "Capture one full screen ({backend:?}) without accessibility evidence. Secrets may be visible."
+        ),
+        args_sha256: digest.clone(),
+        observation_id: None,
+        observation_hash: None,
+        request: None,
+        created_at: now,
+        expires_at: now + ChronoDuration::seconds(60),
+        status: ApprovalStatus::Pending,
+        resolved_at: None,
+        approver: None,
+        resolution_reason: None,
+    };
+    if let Err(e) = state.runtime.journal().append_audit_event(&NewAuditEvent {
+        session_id,
+        caller: "gateway".into(),
+        bot_id: None,
+        event_type: AuditEventType::ApprovalRequested,
+        plane: Some(AuditPlane::Computer),
+        action_type: Some(card.action_type.clone()),
+        scope: Some(scope),
+        outcome: AuditOutcome::RequireApproval,
+        code: None,
+        reason: Some(card.summary.clone()),
+        action_id: Some(aid.clone()),
+        observation_id: None,
+        args_sha256: Some(digest),
+        evidence_sha256: None,
+    }) {
+        return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+    }
+    state.approvals.insert(aid, card.clone());
+    state.publish_event("approval_requested", json!(card));
+    rpc_ok(id, json!({"approval_card":card}))
+}
+
 fn handle_observe<A: ComputerAdapter>(
     state: &mut GatewayState<A>,
     id: Value,
@@ -307,6 +369,19 @@ fn handle_observe<A: ComputerAdapter>(
     };
 
     match state.runtime.observe(&session_id) {
+        Err(vanta_desk_core::DeskError::Protocol {
+            code: vanta_desk_protocol::ErrorCode::DeskSensitiveSurface,
+            message,
+        }) if message == vanta_desk_core::MISSING_ACCESSIBILITY
+            && state.runtime.capture_operator_configured()
+            && matches!(
+                state.runtime.adapter().backend_kind(),
+                vanta_desk_protocol::BackendKind::X11
+                    | vanta_desk_protocol::BackendKind::WaylandPortal
+            ) =>
+        {
+            request_capture(state, id, session_id)
+        }
         Ok(obs) => {
             let obs_val = serde_json::to_value(&obs).unwrap_or_else(|_| json!({}));
             state.last_observation = Some(obs.clone());
@@ -444,7 +519,7 @@ fn handle_act<A: ComputerAdapter>(state: &mut GatewayState<A>, id: Value, params
             args_sha256,
             observation_id: req.observation_id.clone(),
             observation_hash,
-            request: req,
+            request: Some(req),
             created_at: now,
             expires_at: now + ChronoDuration::minutes(5),
             status: ApprovalStatus::Pending,
@@ -481,21 +556,20 @@ fn handle_act<A: ComputerAdapter>(state: &mut GatewayState<A>, id: Value, params
     rpc_ok(id, json!({ "result": result }))
 }
 
-fn expire_stale_approvals<A: ComputerAdapter>(state: &mut GatewayState<A>) {
+fn expire_stale_approvals<A: ComputerAdapter>(
+    state: &mut GatewayState<A>,
+) -> Result<(), vanta_desk_journal::JournalError> {
     let now = Utc::now();
     let expired_ids: Vec<String> = state
         .approvals
         .values()
-        .filter(|c| c.status == ApprovalStatus::Pending && now > c.expires_at)
+        .filter(|c| c.status == ApprovalStatus::Pending && now >= c.expires_at)
         .map(|c| c.approval_id.clone())
         .collect();
 
     for aid in expired_ids {
         if let Some(card) = state.approvals.get_mut(&aid) {
-            card.status = ApprovalStatus::Expired;
-            card.resolved_at = Some(now);
-            card.resolution_reason = Some("approval card expired".to_string());
-            let _ = state.runtime.journal().append_audit_event(&NewAuditEvent {
+            state.runtime.journal().append_audit_event(&NewAuditEvent {
                 session_id: card.session_id.clone(),
                 caller: "vanta-desk-gateway".to_string(),
                 bot_id: None,
@@ -510,9 +584,13 @@ fn expire_stale_approvals<A: ComputerAdapter>(state: &mut GatewayState<A>) {
                 observation_id: card.observation_id.clone(),
                 args_sha256: Some(card.args_sha256.clone()),
                 evidence_sha256: None,
-            });
+            })?;
+            card.status = ApprovalStatus::Expired;
+            card.resolved_at = Some(now);
+            card.resolution_reason = Some("approval card expired".to_string());
         }
     }
+    Ok(())
 }
 
 fn handle_approvals_list<A: ComputerAdapter>(
@@ -520,7 +598,9 @@ fn handle_approvals_list<A: ComputerAdapter>(
     id: Value,
     params: &Value,
 ) -> Value {
-    expire_stale_approvals(state);
+    if let Err(e) = expire_stale_approvals(state) {
+        return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+    }
     let session_filter = params.get("session_id").and_then(Value::as_str);
     let include_resolved = params
         .get("include_resolved")
@@ -542,8 +622,11 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
     state: &mut GatewayState<A>,
     id: Value,
     params: &Value,
+    secret: Option<&str>,
 ) -> Value {
-    expire_stale_approvals(state);
+    if let Err(e) = expire_stale_approvals(state) {
+        return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+    }
 
     let Some(approval_id) = params.get("approval_id").and_then(Value::as_str) else {
         return rpc_err(id, ERR_INVALID_PARAMS, "missing approval_id", None);
@@ -590,38 +673,64 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
         );
     }
 
+    let approver = if existing.request.is_none() {
+        if !state.runtime.authenticate_capture_operator(secret) {
+            return rpc_err(
+                id,
+                ERR_INVALID_PARAMS,
+                "capture operator authentication required",
+                None,
+            );
+        }
+        if decision == "approve" && !execute {
+            return rpc_err(
+                id,
+                ERR_INVALID_PARAMS,
+                "capture requires execute=true",
+                None,
+            );
+        }
+        "capture-operator".to_owned()
+    } else {
+        approver
+    };
     match decision {
         "approve" => {
-            let binding = ApprovalBinding {
-                session_id: &existing.session_id,
-                action_type: existing.request.action_type,
-                args_sha256: &existing.args_sha256,
-                observation_id: existing.observation_id.as_deref(),
+            let grant = if existing.request.is_none() {
+                match state.runtime.approve_capture(
+                    secret,
+                    &existing.session_id,
+                    approval_id,
+                    existing.expires_at,
+                    &existing.args_sha256,
+                ) {
+                    Ok(grant) => Some(grant),
+                    Err(e) => return rpc_err(id, ERR_INTERNAL, e.to_string(), None),
+                }
+            } else {
+                if let Err(e) = state.runtime.journal().append_audit_event(&NewAuditEvent {
+                    session_id: existing.session_id.clone(),
+                    caller: approver.clone(),
+                    bot_id: None,
+                    event_type: AuditEventType::ApprovalGranted,
+                    plane: Some(AuditPlane::from(existing.plane)),
+                    action_type: Some(existing.action_type.clone()),
+                    scope: Some(existing.scope.clone()),
+                    outcome: AuditOutcome::Allow,
+                    code: None,
+                    reason: reason
+                        .clone()
+                        .or_else(|| Some(format!("approved via gateway card {approval_id}"))),
+                    action_id: Some(existing.action_id.clone()),
+                    observation_id: existing.observation_id.clone(),
+                    args_sha256: Some(existing.args_sha256.clone()),
+                    evidence_sha256: None,
+                }) {
+                    return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+                }
+
+                None
             };
-            let token = state
-                .runtime
-                .approvals()
-                .mint(&binding, ChronoDuration::seconds(120));
-
-            let _ = state.runtime.journal().append_audit_event(&NewAuditEvent {
-                session_id: existing.session_id.clone(),
-                caller: approver.clone(),
-                bot_id: None,
-                event_type: AuditEventType::ApprovalGranted,
-                plane: Some(AuditPlane::from(existing.plane)),
-                action_type: Some(existing.action_type.clone()),
-                scope: Some(existing.scope.clone()),
-                outcome: AuditOutcome::Allow,
-                code: None,
-                reason: reason
-                    .clone()
-                    .or_else(|| Some(format!("approved via gateway card {approval_id}"))),
-                action_id: Some(existing.action_id.clone()),
-                observation_id: existing.observation_id.clone(),
-                args_sha256: Some(existing.args_sha256.clone()),
-                evidence_sha256: None,
-            });
-
             let mut updated = existing.clone();
             updated.status = ApprovalStatus::Approved;
             updated.resolved_at = Some(Utc::now());
@@ -641,8 +750,25 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
                 }),
             );
 
+            if let Some(grant) = grant {
+                return match state.runtime.capture_after_approval(grant) {
+                    Ok(obs) => rpc_ok(id, json!({"approval_card":updated,"observation":obs})),
+                    Err(e) => rpc_err(id, ERR_INTERNAL, e.to_string(), None),
+                };
+            }
+            let request = updated.request.as_ref().expect("action card");
+            let binding = ApprovalBinding {
+                session_id: &existing.session_id,
+                action_type: request.action_type,
+                args_sha256: &existing.args_sha256,
+                observation_id: existing.observation_id.as_deref(),
+            };
+            let token = state
+                .runtime
+                .approvals()
+                .mint(&binding, ChronoDuration::seconds(120));
             if execute {
-                let mut exec_req = updated.request.clone();
+                let mut exec_req = request.clone();
                 exec_req.action_id = format!("act_{}", Uuid::new_v4().simple());
                 exec_req.approval_token = Some(token.clone());
                 let exec_res = state.runtime.act(&updated.session_id, &exec_req);
@@ -673,7 +799,7 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
             }
         }
         "deny" => {
-            let _ = state.runtime.journal().append_audit_event(&NewAuditEvent {
+            if let Err(e) = state.runtime.journal().append_audit_event(&NewAuditEvent {
                 session_id: existing.session_id.clone(),
                 caller: approver.clone(),
                 bot_id: None,
@@ -690,7 +816,13 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
                 observation_id: existing.observation_id.clone(),
                 args_sha256: Some(existing.args_sha256.clone()),
                 evidence_sha256: None,
-            });
+            }) {
+                // A failed audit write must never leave a refused capture redeemable.
+                if existing.request.is_none() {
+                    state.approvals.remove(approval_id);
+                }
+                return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+            }
 
             let mut updated = existing;
             updated.status = ApprovalStatus::Denied;

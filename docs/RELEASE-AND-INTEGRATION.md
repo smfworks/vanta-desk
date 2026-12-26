@@ -24,7 +24,7 @@ If `VANTA_DESK_GATEWAY_TOKEN` is unset, `vanta-desk serve` generates a fresh 32-
 - **Constant-time Bearer auth:** Every `POST /rpc` and `GET /events` request requires `Authorization: Bearer <token>` checked in constant time. Missing or invalid tokens return `401 Unauthorized`.
 - **Minimal health check:** `GET /healthz` returns `{"status":"ok","protocol":"vanta.desk/v1"}` without leaking tokens, sessions, or screen content.
 - **Deny-by-default sessions:** Every session created via `desk.session.create` starts with all 14 capability scopes `off` unless explicitly granted `allow` or `ask`.
-- **Native OS adapter by default:** Both `vanta-desk serve` and `vanta-desk mcp serve` select the host's native Computer adapter (Linux Wayland/X11, macOS CoreGraphics/AX/CGEvent, Windows WGC/UIA/SendInput). Pass `--mock` for deterministic offline testing.
+- **Native OS adapter by default:** Both `vanta-desk serve` and `vanta-desk mcp serve` select the host's native Computer adapter (Linux Wayland/X11, macOS CoreGraphics/AX/CGEvent, Windows GDI `BitBlt`/UIA/SendInput). Pass `--mock` for deterministic offline testing.
 
 ### JSON-RPC 2.0 Methods (`POST /rpc`)
 
@@ -34,10 +34,10 @@ If `VANTA_DESK_GATEWAY_TOKEN` is unset, `vanta-desk serve` generates a fresh 32-
 | `desk.session.create` | Create a revocable capability-scoped session (deny-by-default) |
 | `desk.session.list` | List currently active sessions (session id, caller, scopes, expiry; never bearer tokens) |
 | `desk.session.revoke` | Immediately revoke a session and cancel any pending Approval Cards for that session |
-| `desk.observe` | Capture a redacted Computer-plane observation and broadcast an SSE `observation` event |
+| `desk.observe` | Return a redacted observation and broadcast it over SSE, or request Linux capture approval as described below |
 | `desk.act` | Execute a policy-gated action; when policy is `ask`, creates a pending **Approval Card** and broadcasts `approval_requested` instead of executing |
 | `desk.approvals.list` | List pending (or resolved) Approval Cards; automatically expires stale cards |
-| `desk.approvals.resolve` | Resolve a card (`approve` or `deny`), mint a single-use HMAC approval token on `approve`, optionally execute immediately (`execute: true`), and log to the SHA-256 audit chain |
+| `desk.approvals.resolve` | Resolve an action card (`approve` or `deny`), mint a single-use HMAC approval token on `approve`, optionally execute immediately (`execute: true`), and log to the SHA-256 audit chain |
 | `desk.audit.verify` | Verify SQLite WAL SHA-256 hash chain integrity and monotonic row IDs |
 
 ### Live View & Approval Console (`GET /` + `GET /events`)
@@ -47,6 +47,24 @@ Open `http://127.0.0.1:8787/` in a local browser:
 - Paste the gateway Bearer token into the header bar (held strictly in page memory; never written to browser storage or URL query strings).
 - Streams live `observation`, `approval_requested`, `approval_resolved`, and `audit_event` Server-Sent Events over `GET /events`.
 - Displays the latest redacted screenshot, pending Approval Cards with **Approve & Execute / Approve Token / Deny** actions, and live audit-chain verification status.
+
+### One-time Linux screen capture without accessibility evidence
+
+X11 and Wayland require accessibility evidence even for a blank desktop. If AT-SPI is unavailable, the native gateway can ask a human operator to authorize one full-screen capture. **Passwords and other sensitive content may be visible.** Close sensitive windows first. The backend still redacts detected private windows, protected applications and known password fields. Wayland compositor or portal consent may also be required.
+
+1. Configure `VANTA_DESK_CAPTURE_OPERATOR_TOKEN` in the daemon environment before starting `serve`. Use a separate random secret such as 32 random bytes encoded as hex. Unset, short (under 32 bytes), whitespace-padded or gateway-identical credentials disable the fallback. Keep the operator credential and daemon environment inaccessible to agents. Use a trusted operator console outside agent control and a persistent `--audit-db` for audit retention across restarts.
+2. Request `desk.observe` with `desk.screen.observe` set to `allow`. When evidence is missing the response contains `result.approval_card` with a unique ID, session, backend and 60-second deadline. No frame is returned at this stage.
+3. Review the session and request in Live View. Choose **Approve one capture** or **Deny**, enter the separate operator token and confirm. The console clears the field before sending the decision. Each capture requires a fresh decision.
+
+For direct JSON-RPC use, send the usual gateway bearer and the additional `X-Desk-Capture-Operator` header on the resolution request only. Use the pending card ID in this request.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"desk.approvals.resolve","params":{"approval_id":"<card-id>","decision":"approve","execute":true}}
+```
+
+Use `"decision":"deny"` to refuse. Approval executes immediately and returns `result.observation` only to the resolving operator. The frame stays out of shared SSE history and the action cache. Unknown sensitivity remains unknown. Accessibility trees still require `desk.accessibility.read` set to `allow`. The card cannot authorize input, follow-up captures or session changes.
+
+The journal links the request, decision and successful observation by capture ID. Refusal, expiry, revocation, emergency stop and audit failure block delivery. An expired card is recorded when approvals are next listed or resolved. Direct adapter and MCP requests without the operator workflow remain closed when evidence is missing.
 
 ---
 

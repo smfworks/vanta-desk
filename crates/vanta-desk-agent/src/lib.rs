@@ -830,6 +830,7 @@ mod tests {
         );
         let mut ses = Session::new("ses_agent", "agent-test", ChronoDuration::minutes(5));
         ses.set_scope(CapabilityScope::DeskScreenObserve, ScopeState::Allow);
+        ses.set_scope(CapabilityScope::DeskAccessibilityRead, ScopeState::Allow);
         ses.set_scope(CapabilityScope::DeskInputPointer, pointer_state);
         rt.register_session(ses).unwrap();
         (rt, "ses_agent".to_string(), ApprovalAuthority::new(secret))

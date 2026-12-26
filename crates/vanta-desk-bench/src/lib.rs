@@ -345,6 +345,7 @@ fn bench_computer_observe_and_redaction() -> Result<(), String> {
     );
     let mut session = Session::new("bench_obs", "bench", ChronoDuration::minutes(5));
     session.set_scope(CapabilityScope::DeskScreenObserve, ScopeState::Allow);
+    session.set_scope(CapabilityScope::DeskAccessibilityRead, ScopeState::Allow);
     session.set_scope(CapabilityScope::DeskInputPointer, ScopeState::Allow);
     runtime
         .register_session(session)
@@ -394,6 +395,7 @@ fn bench_policy_fail_closed_and_hitl() -> Result<(), String> {
     );
     let mut session = Session::new("bench_pol", "bench", ChronoDuration::minutes(5));
     session.set_scope(CapabilityScope::DeskScreenObserve, ScopeState::Allow);
+    session.set_scope(CapabilityScope::DeskAccessibilityRead, ScopeState::Allow);
     session.set_scope(CapabilityScope::DeskInputPointer, ScopeState::Ask);
     runtime
         .register_session(session)
@@ -689,6 +691,7 @@ fn bench_agent_evidence_gated_multistep() -> Result<(), String> {
     );
     let mut session = Session::new("bench_ag", "bench", ChronoDuration::minutes(5));
     session.set_scope(CapabilityScope::DeskScreenObserve, ScopeState::Allow);
+    session.set_scope(CapabilityScope::DeskAccessibilityRead, ScopeState::Allow);
     session.set_scope(CapabilityScope::DeskInputPointer, ScopeState::Ask);
     runtime
         .register_session(session)

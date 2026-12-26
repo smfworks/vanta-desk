@@ -964,6 +964,15 @@ impl WaylandBackend {
         ax_tree: Option<vanta_desk_protocol::AxNode>,
         embed_base64: bool,
     ) -> Result<(vanta_desk_protocol::Observation, Vec<u8>), DeskError> {
+        self.capture(session_id, ax_tree, embed_base64, false)
+    }
+    pub(crate) fn capture(
+        &mut self,
+        session_id: &str,
+        ax_tree: Option<vanta_desk_protocol::AxNode>,
+        embed_base64: bool,
+        approved: bool,
+    ) -> Result<(vanta_desk_protocol::Observation, Vec<u8>), DeskError> {
         use base64::Engine;
         use chrono::{Duration, Utc};
         use vanta_desk_protocol::{
@@ -973,6 +982,13 @@ impl WaylandBackend {
 
         use crate::hyprland::HyprlandIpcClient;
         use crate::sensitive::{classify_sensitive_state, redact_rgba_and_encode_png};
+
+        if ax_tree.is_none() && !approved {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSensitiveSurface,
+                vanta_desk_core::MISSING_ACCESSIBILITY,
+            ));
+        }
 
         let capture_mode = select_wayland_capture_mode(
             self.probe.compositor,
