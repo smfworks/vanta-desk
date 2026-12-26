@@ -23,3 +23,7 @@ vanta-desk-protocol.workspace = true
 libc.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+vanta-desk-gateway.workspace = true
+vanta-desk-journal.workspace = true

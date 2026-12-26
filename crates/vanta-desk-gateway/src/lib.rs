@@ -24,6 +24,7 @@ use crate::console::CONSOLE_HTML;
 use crate::http::{
     HttpParseError, read_http_request, write_http_response, write_sse_frame, write_sse_headers,
 };
+#[cfg(test)]
 use crate::rpc::dispatch_rpc;
 
 /// Environment variable checked for a preconfigured gateway Bearer token.
@@ -92,7 +93,7 @@ pub struct ApprovalCard {
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_hash: Option<String>,
-    pub request: ActionRequest,
+    pub request: Option<ActionRequest>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub status: ApprovalStatus,
@@ -133,6 +134,13 @@ impl<A: ComputerAdapter> GatewayState<A> {
             next_event_id: 1,
             events: VecDeque::with_capacity(MAX_EVENT_HISTORY),
         }
+    }
+
+    pub fn configure_operator(&mut self, gateway: &str, secret: String) {
+        let secret = Zeroizing::new(secret);
+        let distinct = !constant_time_eq(secret.as_bytes(), gateway.as_bytes());
+        self.runtime
+            .set_capture_operator(distinct.then_some(secret.as_str()));
     }
 
     pub fn publish_event(&mut self, event_type: &str, data: Value) -> u64 {
@@ -266,11 +274,15 @@ impl<A: ComputerAdapter + 'static> GatewayServer<A> {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
 
+        let mut state = GatewayState::new(runtime, config.adapter_label);
+        if let Ok(secret) = std::env::var("VANTA_DESK_CAPTURE_OPERATOR_TOKEN") {
+            state.configure_operator(&token, secret);
+        }
         Ok(Self {
             listener,
             addr,
             token,
-            state: Arc::new(Mutex::new(GatewayState::new(runtime, config.adapter_label))),
+            state: Arc::new(Mutex::new(state)),
             shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -365,6 +377,7 @@ fn dispatch_authenticated<A: ComputerAdapter>(
     state: &Mutex<GatewayState<A>>,
     cancellations: &vanta_desk_core::SessionCancellations,
     body: &[u8],
+    secret: Option<&str>,
 ) -> Value {
     // Signal before waiting for execution to finish. Normal dispatch persists revocation.
     if let Ok(payload) = serde_json::from_slice::<Value>(body) {
@@ -375,7 +388,7 @@ fn dispatch_authenticated<A: ComputerAdapter>(
         }
     }
     match state.lock() {
-        Ok(mut guard) => dispatch_rpc(&mut guard, body),
+        Ok(mut guard) => rpc::dispatch_with_operator_token(&mut guard, body, secret),
         Err(_) => json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -448,7 +461,14 @@ fn handle_connection<A: ComputerAdapter>(
                 );
                 return;
             }
-            let response = dispatch_authenticated(state, cancellations, &req.body);
+            let response = dispatch_authenticated(
+                state,
+                cancellations,
+                &req.body,
+                req.headers
+                    .get("x-desk-capture-operator")
+                    .map(String::as_str),
+            );
             let body = response.to_string();
             let _ =
                 write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
@@ -1115,7 +1135,7 @@ mod tests {
         let state = Mutex::new(GatewayState::new(rt, "mock"));
         thread::scope(|scope| {
             let guard = state.lock().unwrap();
-            let task=scope.spawn(||dispatch_authenticated(&state,&cancellations,br#"{"jsonrpc":"2.0","method":"desk.session.revoke","params":{"session_id":"test"}}"#));
+            let task=scope.spawn(||dispatch_authenticated(&state,&cancellations,br#"{"jsonrpc":"2.0","method":"desk.session.revoke","params":{"session_id":"test"}}"#,None));
             let start = std::time::Instant::now();
             while !handle.is_cancelled() && start.elapsed() < Duration::from_secs(2) {
                 thread::sleep(Duration::from_millis(5));
@@ -1156,3 +1176,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod capture_tests;

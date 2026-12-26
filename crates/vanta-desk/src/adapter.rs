@@ -82,6 +82,16 @@ impl ComputerAdapter for NativeComputerAdapter {
         }
     }
 
+    fn observe_approved(
+        &self,
+        session_id: &str,
+        permit: vanta_desk_core::CapturePermit,
+    ) -> Result<Observation, DeskError> {
+        match self {
+            Self::Linux(a) => a.observe_approved(session_id, permit),
+            _ => self.observe(session_id),
+        }
+    }
     fn observe(&self, session_id: &str) -> Result<Observation, DeskError> {
         match self {
             Self::Linux(a) => a.observe(session_id),
