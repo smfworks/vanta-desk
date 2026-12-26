@@ -24,7 +24,7 @@ If `VANTA_DESK_GATEWAY_TOKEN` is unset, `vanta-desk serve` generates a fresh 32-
 - **Constant-time Bearer auth:** Every `POST /rpc` and `GET /events` request requires `Authorization: Bearer <token>` checked in constant time. Missing or invalid tokens return `401 Unauthorized`.
 - **Minimal health check:** `GET /healthz` returns `{"status":"ok","protocol":"vanta.desk/v1"}` without leaking tokens, sessions, or screen content.
 - **Deny-by-default sessions:** Every session created via `desk.session.create` starts with all 14 capability scopes `off` unless explicitly granted `allow` or `ask`.
-- **Native OS adapter by default:** Both `vanta-desk serve` and `vanta-desk mcp serve` select the host's native Computer adapter (Linux Wayland/X11, macOS CoreGraphics/AX/CGEvent, Windows WGC/UIA/SendInput). Pass `--mock` for deterministic offline testing.
+- **Native OS adapter by default:** Both `vanta-desk serve` and `vanta-desk mcp serve` select the host's native Computer adapter (Linux Wayland/X11, macOS CoreGraphics/AX/CGEvent, Windows GDI `BitBlt`/UIA/SendInput). Pass `--mock` for deterministic offline testing.
 
 ### JSON-RPC 2.0 Methods (`POST /rpc`)
 

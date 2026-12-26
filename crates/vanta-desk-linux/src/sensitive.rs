@@ -95,6 +95,9 @@ pub fn classify_sensitive_state(
         }
     }
 
+    if ax_tree.is_none() && state == SensitiveState::Clear {
+        state = SensitiveState::Unknown;
+    }
     (state, redactions)
 }
 
@@ -119,6 +122,14 @@ fn collect_password_rects(node: &AxNode, redactions: &mut Vec<Rect>, focused_pas
             collect_password_rects(child, redactions, focused_password);
         }
     }
+}
+
+#[test]
+fn missing_accessibility_is_unknown() {
+    assert_eq!(
+        classify_sensitive_state(&[], None, None).0,
+        SensitiveState::Unknown
+    );
 }
 
 /// Applies solid black redaction rectangles in-place to an RGBA8 frame buffer, encodes it

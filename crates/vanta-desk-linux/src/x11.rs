@@ -462,6 +462,12 @@ pub mod live {
             let (windows, focused_window_id) = self.list_windows_and_focus();
             let (sensitive_state, redactions) =
                 classify_sensitive_state(&windows, focused_window_id.as_deref(), ax_tree.as_ref());
+            if sensitive_state == vanta_desk_protocol::SensitiveState::Unknown {
+                return Err(DeskError::protocol(
+                    ErrorCode::DeskSensitiveSurface,
+                    "accessibility evidence unavailable",
+                ));
+            }
 
             let (width, height, mut rgba) = self.capture_root_rgba()?;
             let (png_bytes, screen_hash) =

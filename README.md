@@ -16,7 +16,7 @@ One native binary per OS and architecture (`linux`, `macos`, `windows` × `amd64
 - **Models propose, runtime decides:** Every action passes session validity, deny-by-default scope checks (14 scopes, all `Off` by default), observation freshness checks, sensitive-surface guards, and exact-argument HMAC approvals before dispatch.
 - **Observation-bound GUI & Browser actions:** Every GUI or browser action cites an `observation_id`. Stale focus, moved/changed targets, expired snapshots, password fields, or protected apps are rejected before input is synthesized.
 - **Write-ahead journal (reconcile, never blind replay):** Every intent is committed to SQLite WAL before dispatch. After a crash, `in_flight` actions transition to `uncertain` so the runtime verifies via a fresh observation rather than replaying side effects.
-- **Tamper-evident audit log:** Every decision and execution appends to a SHA-256 hash-chained audit log that detects modification, deletion, or chain breaks.
+- **Tamper-evident audit log:** Every decision and execution appends to a SHA-256 hash-chained audit log that detects edits and interior deletions. Detecting removal of a valid trailing suffix requires an independently trusted chain head.
 
 ## Quickstart
 
@@ -50,7 +50,7 @@ cargo run --bin vanta-desk -- mcp serve
 - `crates/vanta-desk-terminal` — Governed PTY/ConPTY terminal plane with cwd allowlists, env scrubbing, timeouts, output redaction, and mid-stream cancellation.
 - `crates/vanta-desk-linux` — Linux Computer plane (Wayland Portal/PipeWire/EIS, Hyprland IPC, X11 fallback, AT-SPI2, sensitive-surface redaction).
 - `crates/vanta-desk-macos` — macOS Computer plane (CoreGraphics/ScreenCaptureKit, AXUIElement, CGEvent, TCC fail-closed checks, Retina scaling).
-- `crates/vanta-desk-windows` — Windows Computer plane (WGC/GDI display capture, UI Automation, `SendInput`, UIPI/Secure Desktop guards).
+- `crates/vanta-desk-windows` — Windows Computer plane (GDI `BitBlt` display capture, UI Automation, `SendInput`, UIPI/Secure Desktop guards).
 - `crates/vanta-desk-browser` — Pure-Rust CDP Browser plane (loopback guard, URL/domain policy, password DOM/PNG redaction, RFC 6455 WebSocket client & mock CDP server).
 - `crates/vanta-desk-router` — OpenAI-compatible host model router (local loopback & cloud providers, secret redaction, token/step/latency budgets, 429/5xx retries, mock provider).
 - `crates/vanta-desk-agent` — Evidence-gated Observe -> Plan -> Policy -> Approve -> Act -> Verify agent loop with stale-observation rejection, HITL seam, loop detector, and audit verification.

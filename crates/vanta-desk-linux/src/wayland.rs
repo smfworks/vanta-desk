@@ -974,6 +974,13 @@ impl WaylandBackend {
         use crate::hyprland::HyprlandIpcClient;
         use crate::sensitive::{classify_sensitive_state, redact_rgba_and_encode_png};
 
+        if ax_tree.is_none() {
+            return Err(DeskError::protocol(
+                ErrorCode::DeskSensitiveSurface,
+                "accessibility evidence unavailable",
+            ));
+        }
+
         let capture_mode = select_wayland_capture_mode(
             self.probe.compositor,
             &self.probe.portal,

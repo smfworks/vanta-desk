@@ -481,7 +481,9 @@ fn handle_act<A: ComputerAdapter>(state: &mut GatewayState<A>, id: Value, params
     rpc_ok(id, json!({ "result": result }))
 }
 
-fn expire_stale_approvals<A: ComputerAdapter>(state: &mut GatewayState<A>) {
+fn expire_stale_approvals<A: ComputerAdapter>(
+    state: &mut GatewayState<A>,
+) -> Result<(), vanta_desk_journal::JournalError> {
     let now = Utc::now();
     let expired_ids: Vec<String> = state
         .approvals
@@ -492,10 +494,7 @@ fn expire_stale_approvals<A: ComputerAdapter>(state: &mut GatewayState<A>) {
 
     for aid in expired_ids {
         if let Some(card) = state.approvals.get_mut(&aid) {
-            card.status = ApprovalStatus::Expired;
-            card.resolved_at = Some(now);
-            card.resolution_reason = Some("approval card expired".to_string());
-            let _ = state.runtime.journal().append_audit_event(&NewAuditEvent {
+            state.runtime.journal().append_audit_event(&NewAuditEvent {
                 session_id: card.session_id.clone(),
                 caller: "vanta-desk-gateway".to_string(),
                 bot_id: None,
@@ -510,9 +509,13 @@ fn expire_stale_approvals<A: ComputerAdapter>(state: &mut GatewayState<A>) {
                 observation_id: card.observation_id.clone(),
                 args_sha256: Some(card.args_sha256.clone()),
                 evidence_sha256: None,
-            });
+            })?;
+            card.status = ApprovalStatus::Expired;
+            card.resolved_at = Some(now);
+            card.resolution_reason = Some("approval card expired".to_string());
         }
     }
+    Ok(())
 }
 
 fn handle_approvals_list<A: ComputerAdapter>(
@@ -520,7 +523,9 @@ fn handle_approvals_list<A: ComputerAdapter>(
     id: Value,
     params: &Value,
 ) -> Value {
-    expire_stale_approvals(state);
+    if let Err(e) = expire_stale_approvals(state) {
+        return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+    }
     let session_filter = params.get("session_id").and_then(Value::as_str);
     let include_resolved = params
         .get("include_resolved")
@@ -543,7 +548,9 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
     id: Value,
     params: &Value,
 ) -> Value {
-    expire_stale_approvals(state);
+    if let Err(e) = expire_stale_approvals(state) {
+        return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+    }
 
     let Some(approval_id) = params.get("approval_id").and_then(Value::as_str) else {
         return rpc_err(id, ERR_INVALID_PARAMS, "missing approval_id", None);
@@ -592,18 +599,7 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
 
     match decision {
         "approve" => {
-            let binding = ApprovalBinding {
-                session_id: &existing.session_id,
-                action_type: existing.request.action_type,
-                args_sha256: &existing.args_sha256,
-                observation_id: existing.observation_id.as_deref(),
-            };
-            let token = state
-                .runtime
-                .approvals()
-                .mint(&binding, ChronoDuration::seconds(120));
-
-            let _ = state.runtime.journal().append_audit_event(&NewAuditEvent {
+            if let Err(e) = state.runtime.journal().append_audit_event(&NewAuditEvent {
                 session_id: existing.session_id.clone(),
                 caller: approver.clone(),
                 bot_id: None,
@@ -620,7 +616,19 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
                 observation_id: existing.observation_id.clone(),
                 args_sha256: Some(existing.args_sha256.clone()),
                 evidence_sha256: None,
-            });
+            }) {
+                return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+            }
+            let binding = ApprovalBinding {
+                session_id: &existing.session_id,
+                action_type: existing.request.action_type,
+                args_sha256: &existing.args_sha256,
+                observation_id: existing.observation_id.as_deref(),
+            };
+            let token = state
+                .runtime
+                .approvals()
+                .mint(&binding, ChronoDuration::seconds(120));
 
             let mut updated = existing.clone();
             updated.status = ApprovalStatus::Approved;
@@ -673,7 +681,7 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
             }
         }
         "deny" => {
-            let _ = state.runtime.journal().append_audit_event(&NewAuditEvent {
+            if let Err(e) = state.runtime.journal().append_audit_event(&NewAuditEvent {
                 session_id: existing.session_id.clone(),
                 caller: approver.clone(),
                 bot_id: None,
@@ -690,7 +698,9 @@ fn handle_approvals_resolve<A: ComputerAdapter>(
                 observation_id: existing.observation_id.clone(),
                 args_sha256: Some(existing.args_sha256.clone()),
                 evidence_sha256: None,
-            });
+            }) {
+                return rpc_err(id, ERR_INTERNAL, e.to_string(), None);
+            }
 
             let mut updated = existing;
             updated.status = ApprovalStatus::Denied;

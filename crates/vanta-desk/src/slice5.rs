@@ -188,6 +188,7 @@ pub fn run_agent(
     );
     let mut ses = Session::new("ses_agent_cli", "cli-agent", ChronoDuration::minutes(10));
     ses.set_scope(CapabilityScope::DeskScreenObserve, ScopeState::Allow);
+    ses.set_scope(CapabilityScope::DeskAccessibilityRead, ScopeState::Allow);
     ses.set_scope(CapabilityScope::DeskInputPointer, ScopeState::Allow);
     if let Err(e) = runtime.register_session(ses) {
         eprintln!("agent run: failed to register session: {e}");
@@ -467,6 +468,7 @@ pub fn run_slice5_conformance_cases() -> Vec<ConformanceCaseResult> {
             );
             let mut ses = Session::new("ses_s5_agent", "conformance", ChronoDuration::minutes(5));
             ses.set_scope(CapabilityScope::DeskScreenObserve, ScopeState::Allow);
+            ses.set_scope(CapabilityScope::DeskAccessibilityRead, ScopeState::Allow);
             ses.set_scope(CapabilityScope::DeskInputPointer, ScopeState::Ask);
             rt.register_session(ses).map_err(|e| e.to_string())?;
 

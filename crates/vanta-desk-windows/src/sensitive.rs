@@ -174,7 +174,18 @@ pub fn classify_sensitive_state(
     if ax_tree.is_some_and(tree_has_focused_password_field) {
         return SensitiveState::PasswordFieldFocused;
     }
+    if ax_tree.is_none() {
+        return SensitiveState::Unknown;
+    }
     SensitiveState::Clear
+}
+
+#[test]
+fn missing_accessibility_is_unknown() {
+    assert_eq!(
+        classify_sensitive_state(None, None, false),
+        SensitiveState::Unknown
+    );
 }
 
 /// Redacts specified rectangles (in capture-relative pixel coordinates) to solid opaque black

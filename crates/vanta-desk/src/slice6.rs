@@ -299,6 +299,7 @@ pub fn run_slice6_conformance_cases() -> Vec<ConformanceCaseResult> {
                             "caller": "conformance",
                             "scopes": {
                                 "desk.screen.observe": "allow",
+                                "desk.accessibility.read": "allow",
                                 "desk.input.pointer": "ask"
                             }
                         }
